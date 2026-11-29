@@ -1,57 +1,57 @@
 # Music Classifier
 
 
-## Članovi tima
+## Team Members
 
 - **Marko Vučić (06/2022)**
 - **David Dedić (48/2022)**
 
-## Opis projekta
+## Project Description
 
-Cilj projekta je razvoj i poređenje različitih pristupa za **automatsku klasifikaciju kompozitora klasične muzike** na osnovu muzičkih zapisa.
+The goal of this project is to develop and compare different approaches for **automatic classical music composer classification** based on musical data.
 
-U projektu se razmatraju dva glavna tipa ulaznih podataka:
+The project considers two main types of input data:
 
-- **sirovi audio zapisi**,
-- **MIDI zapisi**.
+- **raw audio recordings**,
+- **MIDI files**.
 
-Nad oba tipa podataka ispituju se različite grupe modela:
+Different groups of models are evaluated on both data types:
 
-- klasični modeli mašinskog učenja,
-- neuronske mreže (potpuno-povezane, konvolutivne i rekurentne neuronske mreže)
+- classical machine learning models,
+- neural networks (fully connected, convolutional, and recurrent neural networks).
 
-Za izbor hiperparametara modela radimo unakrsnom validacijom. A konačnu procjenu modela ugnježđenom unakrsnom validacijom. 
-
----
-
-## Skup podataka
-
-Primarni skup podataka korišćen u projektu je **MusicNet**.
-
-Skup sadrži klasična muzička djela različitih kompozitora i omogućava rad sa audio zapisima, kao i povezivanje sa simboličkim/MIDI informacijama.
-
-U trenutnoj postavci skupa postoji približno **113 djela**, pri čemu je broj djela po pojedinim kompozitorima veoma neujednačen. Poseban problem predstavljaju manje klase, na primjer:
-
-- Brahms — 8 djela,
-- Schubert — 9 djela,
-- Mozart — 11 djela.
-
-Ovakva neuravnoteženost otežava treniranje i evaluaciju modela, posebno neuronskih mreža. Brahms se, na primjer, često miješa sa Beethovenom, što može biti posljedica i stilskih sličnosti.
-
-U projektu takođe imamo svesku gdje smo razmatrali rezultate modela kad izbacimo Brahms-a.
-
-Kao potencijalno proširenje razmatra se i bogatiji skup podataka sa većim brojem kompozicija i kompozitora, kako bi se ispitalo da li veća količina podataka značajno poboljšava performanse neuronskih mreža.
+Hyperparameter selection is performed using cross-validation, while final model evaluation is conducted using nested cross-validation.
 
 ---
 
-## Pristupi i modeli
+## Dataset
 
-### 1. Klasični modeli nad audio zapisima
+The primary dataset used in this project is **MusicNet**.
 
-Iz audio signala izdvajaju se ručno definisane osobine, među kojima su:
+The dataset contains classical music works by various composers and supports working with audio recordings as well as linking them with symbolic/MIDI information.
 
-- MFCC koeficijenti,
-- chroma osobine,
+In the current dataset setup, there are approximately **113 works**, with a highly uneven number of works per composer. Smaller classes pose a particular challenge, for example:
+
+- Brahms — 8 works,
+- Schubert — 9 works,
+- Mozart — 11 works.
+
+This imbalance makes training and evaluating models difficult, especially for neural networks. Brahms, for example, is frequently confused with Beethoven, which may also be a result of stylistic similarities.
+
+The project also includes a notebook examining model results when Brahms is excluded.
+
+As a potential extension, a richer dataset with more compositions and composers is being considered to investigate whether a larger volume of data significantly improves neural network performance.
+
+---
+
+## Approaches and Models
+
+### 1. Classical Models on Audio Recordings
+
+Handcrafted features are extracted from the audio signal, including:
+
+- MFCC coefficients,
+- chroma features,
 - spectral contrast,
 - spectral centroid,
 - spectral bandwidth,
@@ -60,124 +60,123 @@ Iz audio signala izdvajaju se ručno definisane osobine, među kojima su:
 - delta-MFCC,
 - spectral flatness,
 - zero-crossing rate,
-- tempo i onset osobine,
-- harmonic/percussive osobine.
+- tempo and onset features,
+- harmonic/percussive features.
 
-Ukupan broj korišćenih audio osobina je približno **147**.
+The total number of audio features used is approximately **147**.
 
-Nad ovim reprezentacijama ispituju se modeli kao što su:
+Models evaluated on these representations include:
 
 - Random Forest,
 - Support Vector Machine,
 - XGBoost.
 
-Pored samih performansi, analizira se i važnost pojedinačnih osobina i grupa osobina, kako bi se utvrdilo da li neke karakteristike unose uglavnom šum i mogu biti uklonjene.
+In addition to performance itself, the importance of individual features and feature groups is analyzed to determine whether certain features mostly introduce noise and can be removed.
 
 ---
 
-### 2. Klasični modeli nad MIDI zapisima
+### 2. Classical Models on MIDI Data
 
-Iz MIDI zapisa izdvajaju se osobine koje opisuju različite muzičke karakteristike:
+Features describing various musical characteristics are extracted from MIDI data:
 
-- gustinu nota,
-- statistike visine tona,
-- melodijski kontur i intervale,
-- inter-onset intervale,
-- trajanje nota,
-- akorde i teksturu,
-- histogram pitch klasa,
-- histogram instrumenata,
-- odnos nota na dobu,
-- registar,
-- velocity i dinamiku.
+- note density,
+- pitch statistics,
+- melodic contour and intervals,
+- inter-onset intervals,
+- note duration,
+- chords and texture,
+- pitch-class histogram,
+- instrument histogram,
+- on-beat note ratio,
+- register,
+- velocity and dynamics.
 
-Trenutna MIDI reprezentacija sadrži približno **56 osobina**.
+The current MIDI representation contains approximately **56 features**.
 
-Nad ovim osobinama takođe se ispituju SVM, Random Forest i XGBoost modeli.
-
----
-
-### 3. Neuronske mreže nad audio podacima
-
-Ispituju se dva glavna pristupa:
-
-1. **mel-spektrogram → CRNN**,  
-2. **ručno izdvojene audio osobine → fully connected neuronska mreža**.
-
-Glavni problem kod ovih modela je overfitting zbog malog broja nezavisnih kompozicija.
+SVM, Random Forest, and XGBoost models are also evaluated on these features.
 
 ---
 
-### 4. Neuronske mreže nad MIDI podacima
+### 3. Neural Networks on Audio Data
 
-Pored neuronske mreže nad ručno izdvojenim MIDI osobinama, razmatra se i direktniji pristup u kojem se MIDI predstavlja u obliku **piano-roll** tenzora.
+Two main approaches are investigated:
 
-Takva reprezentacija može sadržati:
+1. **mel-spectrogram → CRNN**,  
+2. **handcrafted audio features → fully connected neural network**.
 
-- aktivaciju note,
-- početak i kraj note,
+The main issue with these models is overfitting due to the small number of independent compositions.
+
+---
+
+### 4. Neural Networks on MIDI Data
+
+In addition to neural networks trained on handcrafted MIDI features, a more direct approach is also being considered in which MIDI is represented as a **piano-roll** tensor.
+
+Such a representation can include:
+
+- note activation,
+- note onset and offset,
 - velocity,
-- eventualno dodatne kanale sa drugim muzičkim informacijama.
+- potentially additional channels with other musical information.
 
-Cilj ovog pristupa je da se zadrži vremenska i melodijska struktura koju agregirane statističke osobine djelimično gube.
+The goal of this approach is to preserve the temporal and melodic structure that aggregated statistical features partially lose.
 
 ---
 
-## Evaluacija
+## Evaluation
 
-Za evaluaciju modela koriste se metrike kao što su:
+Model evaluation uses metrics such as:
 
 - accuracy,
 - macro F1-score,
 - confusion matrix,
-- rezultati po pojedinačnim klasama.
+- per-class results.
 
-Posebno je važan **macro F1** u našim eksperimentima, upravo zbog nebalansiranosti klasa.
+**Macro F1** is especially important in our experiments precisely because of class imbalance.
 
-Zato što vremenski ne traju isto sve kompozicije, a prevashodno zato što traju jako dugo, odlučili smo da podijelimo kompoziciju na segmente. U tom slučaju segmenti iste kompozicije moraju se naći u istom skupu tj. ne može se desiti situacija da je jedan segment jedne kompozicije u trening a drugi u test skupu.
+Because compositions do not all have the same length—and primarily because they are very long—we decided to split each composition into segments. In that case, segments from the same composition must stay in the same split, i.e., one segment of a composition cannot be placed in the training set while another is in the test set.
 
-Za finalne rezultate planirano je korišćenje nested cross-validation procedure kako bi izbor hiperparametara bio odvojen od završne procjene modela.
-
-
----
-
-## Struktura projekta
-
-Planirana završna organizacija projekta podrazumijeva odvojene notebook-ove za glavne eksperimente:
-
-- raw audio + klasični modeli,
-- MIDI + klasični modeli,
-- raw audio + neuronske mreže,
-- MIDI + neuronske mreže 
-
-Zajednička funkcionalnost se izdvaja u module za:
-
-- pripremu i filtriranje skupa podataka,
-- ekstrakciju osobina,
-- treniranje i evaluaciju neuronskih mreža,
-' treniranje i evaluaciju klasičnih modela
-- evaluaciju,
-- crtanje grafikona,
-- pokretanje eksperimentalnih pipeline-ova.
+For final results, nested cross-validation is planned so that hyperparameter selection is separated from the final model evaluation.
 
 ---
 
-## Ograničenja
+## Project Structure
 
-Glavno ograničenje projekta je mali broj nezavisnih kompozicija.
+The planned final organization of the project includes separate notebooks for the main experiments:
 
-Iako se iz jednog djela može izdvojiti veliki broj segmenata, ti segmenti nisu potpuno nezavisni primjeri. Zbog toga je broj različitih djela mnogo važniji od samog broja segmenata.
+- raw audio + classical models,
+- MIDI + classical models,
+- raw audio + neural networks,
+- MIDI + neural networks.
 
-Ovo naročito utiče na:
+Shared functionality is extracted into modules for:
 
-- stabilnost rezultata unakrsne validacije,
-- manjinske klase,
-- neuronske mreže velikog kapaciteta,
-- izbor hiperparametara.
+- dataset preparation and filtering,
+- feature extraction,
+- training and evaluation of neural networks,
+- training and evaluation of classical models,
+- evaluation,
+- plotting,
+- running experimental pipelines.
 
-Rezultate zbog toga treba tumačiti zajedno sa rezultatima po klasama i varijacijama između foldova, a ne samo kroz jednu ukupnu metriku.
+---
 
-## Literatura
+## Limitations
 
-https://dorienherremans.com/sites/default/files/Chapter_HerremansEtAl_preprint.pdf
-https://arxiv.org/pdf/2010.14805
+The main limitation of the project is the small number of independent compositions.
+
+Although a large number of segments can be extracted from a single work, those segments are not completely independent samples. Because of this, the number of distinct works is much more important than the number of segments itself.
+
+This particularly affects:
+
+- stability of cross-validation results,
+- minority classes,
+- high-capacity neural networks,
+- hyperparameter selection.
+
+Results should therefore be interpreted together with per-class results and variation across folds, rather than relying on a single overall metric.
+
+## References
+
+- https://dorienherremans.com/sites/default/files/Chapter_HerremansEtAl_preprint.pdf
+- https://arxiv.org/pdf/2010.14805

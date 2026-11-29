@@ -1,19 +1,64 @@
+from concurrent.futures import ProcessPoolExecutor
 import glob
 import hashlib
+import logging
 import os
+import warnings
 
 import numpy as np
 import pandas as pd
 import pretty_midi
 from tqdm import tqdm
 
-from src.utils.paths import CACHE_DIR, RAW_MIDI_DIR
+from src.utils.cache_hash import group_hash
+from src.utils.paths import CACHE_DIR, MUSICNET_NPZ_PATH, RAW_MIDI_DIR
 from src.config import SR, SEGMENT_DURATION, MIN_LAST_DURATION
+
+logger = logging.getLogger(__name__)
 
 LABEL_SPLIT_DIRS = ("train_labels", "test_labels")
 
 # fixed GM instrument program ids present in MusicNet
 INSTRUMENTS = [1, 7, 41, 42, 43, 44, 61, 69, 71, 72, 74]
+
+# piano-roll pitch bounds (standard 88-key piano: A0=21 .. C8=108)
+PIANO_ROLL_MIN_NOTE = 21
+PIANO_ROLL_N_PITCHES = 88
+
+_BASE_NOTE_BEATS = {
+    "breve": 8.0,
+    "whole": 4.0,
+    "half": 2.0,
+    "quarter": 1.0,
+    "eighth": 0.5,
+    "sixteenth": 0.25,
+    "thirty second": 0.125,
+    "sixty fourth": 0.0625,
+    "hundred twenty eighth": 0.03125,
+}
+
+_WORKER_MIDI_NPZ = None
+
+
+def _parse_note_value_beats(note_value):
+    """Parse MusicNet IntervalTree note_value strings (e.g. 'Dotted Eighth', 'Tied Quarter-Sixteenth',
+    'Triplet Sixteenth') into duration in quarter-note beats."""
+    if not isinstance(note_value, str):
+        return 0.0
+    text = note_value.strip().lower()
+    if not text or text == "unknown":
+        return 0.0
+    if text.startswith("tied "):
+        return sum(_parse_note_value_beats(part) for part in text[5:].split("-"))
+    if text.startswith("double dotted "):
+        return 1.75 * _parse_note_value_beats(text[len("double dotted "):])
+    if text.startswith("dotted "):
+        return 1.5 * _parse_note_value_beats(text[len("dotted "):])
+    if text == "triplet":
+        return 1.0 / 3.0
+    if text.startswith("triplet "):
+        return (2.0 / 3.0) * _parse_note_value_beats(text[len("triplet "):])
+    return _BASE_NOTE_BEATS.get(text, 0.0)
 
 
 def _find_labels_path(labels_dir, composition_id):
@@ -23,6 +68,46 @@ def _find_labels_path(labels_dir, composition_id):
             return path
 
     raise FileNotFoundError(f"No label file for composition_id={composition_id} under {labels_dir}")
+
+
+def _find_labels_path_optional(labels_dir, composition_id):
+    if labels_dir is None:
+        return None
+    for split_dir in LABEL_SPLIT_DIRS:
+        path = os.path.join(labels_dir, split_dir, f"{composition_id}.csv")
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _load_notes(labels_dir, composition_id, npz_archive=None):
+    """Load note annotations from MusicNet label CSV or fallback to musicnet.npz IntervalTree."""
+    csv_path = _find_labels_path_optional(labels_dir, composition_id)
+    if csv_path is not None:
+        return pd.read_csv(csv_path)
+
+    if npz_archive is not None:
+        _, tree = npz_archive[str(composition_id)]
+        rows = [
+            (
+                it.begin,
+                it.end,
+                int(it.data[0]),
+                int(it.data[1]),
+                float(it.data[3]),
+                _parse_note_value_beats(it.data[4]),
+            )
+            for it in tree
+        ]
+        return pd.DataFrame(
+            rows,
+            columns=["start_time", "end_time", "instrument", "note", "start_beat", "end_beat"],
+        )
+
+    raise FileNotFoundError(
+        f"No label file for composition_id={composition_id} under {labels_dir} "
+        f"and no fallback archive {MUSICNET_NPZ_PATH}"
+    )
 
 
 def _find_raw_midi_path(composer, composition_id):
@@ -39,8 +124,11 @@ def _load_raw_notes(composer, composition_id):
         return np.empty((0, 2))
 
     try:
-        pm = pretty_midi.PrettyMIDI(path)
-    except Exception:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            pm = pretty_midi.PrettyMIDI(path)
+    except Exception as exc:
+        logger.warning("Failed to parse MIDI %s: %s", path, exc)
         return np.empty((0, 2))
 
     notes = [
@@ -49,17 +137,20 @@ def _load_raw_notes(composer, composition_id):
         for note in instrument.notes
     ]
 
-    return np.array(notes) if notes else np.empty((0, 2))
+    return np.array(notes, dtype=np.float32) if notes else np.empty((0, 2))
 
 
 def extract_velocity_features(raw_notes, start_sec, end_sec):
+    if len(raw_notes) == 0:
+        return [0.0, 0.0, 0.0]
+
     mask = (raw_notes[:, 0] >= start_sec) & (raw_notes[:, 0] < end_sec)
     velocities = raw_notes[mask, 1]
 
     if len(velocities) == 0:
         return [0.0, 0.0, 0.0]
 
-    return [np.mean(velocities), np.std(velocities), velocities.max() - velocities.min()]
+    return [float(np.mean(velocities)), float(np.std(velocities)), float(velocities.max() - velocities.min())]
 
 
 def midi_feature_names():
@@ -138,61 +229,163 @@ def extract_midi_features(notes, window_seconds=SEGMENT_DURATION, velocity_featu
     return np.array(features, dtype=np.float32)
 
 
+def _init_midi_npz_worker(npz_path):
+    global _WORKER_MIDI_NPZ
+    if npz_path is not None and os.path.exists(npz_path):
+        _WORKER_MIDI_NPZ = np.load(npz_path, encoding="latin1", allow_pickle=True)
+
+
+def _extract_recording_midi_features(task):
+    composition_id, composer, work_id, seconds, labels_dir, sr, segment_length, min_last_length, npz_path = task
+    npz_archive = _WORKER_MIDI_NPZ
+    close_local = False
+    if _find_labels_path_optional(labels_dir, composition_id) is None and npz_archive is None and npz_path:
+        npz_archive = np.load(npz_path, encoding="latin1", allow_pickle=True)
+        close_local = True
+
+    try:
+        notes = _load_notes(labels_dir, composition_id, npz_archive=npz_archive)
+    finally:
+        if close_local and npz_archive is not None:
+            npz_archive.close()
+
+    raw_notes = _load_raw_notes(composer, composition_id)
+    total_length = int(seconds * sr)
+
+    X_rec, y_rec, g_rec = [], [], []
+    for start in range(0, total_length, segment_length):
+        end = min(start + segment_length, total_length)
+        if end - start < min_last_length:
+            continue
+
+        segment_notes = notes[(notes["start_time"] >= start) & (notes["start_time"] < end)]
+        if len(segment_notes) < 2:
+            continue
+
+        velocity_features = extract_velocity_features(raw_notes, start / sr, end / sr)
+        X_rec.append(
+            extract_midi_features(
+                segment_notes,
+                window_seconds=(end - start) / sr,
+                velocity_features=velocity_features,
+            )
+        )
+        y_rec.append(composer)
+        g_rec.append(work_id)
+
+    return X_rec, y_rec, g_rec
+
+
 def make_midi_dataset(
     metadata_split,
     labels_dir,
     sr=SR,
     segment_duration=SEGMENT_DURATION,
     min_last_duration=MIN_LAST_DURATION,
-    use_cache=True
+    use_cache=True,
+    n_jobs=1,
+    npz_path=MUSICNET_NPZ_PATH,
 ):
+    """Extract and cache the 56 handcrafted MIDI features per segment.
+    Reads MusicNet label CSVs when available, falling back to musicnet.npz IntervalTrees."""
     ids = sorted(metadata_split["id"].astype(str).tolist())
-    with open(__file__, "rb") as f:
-        code_hash = hashlib.sha1(f.read()).hexdigest()[:8]
-    key = f"midi|{sr}|{segment_duration}|{min_last_duration}|{code_hash}|{','.join(ids)}"
-    cache_path = CACHE_DIR / f"{hashlib.sha1(key.encode()).hexdigest    ()[:16]}.npz"
+    has_raw_midis = os.path.isdir(RAW_MIDI_DIR)
+    if not has_raw_midis:
+        logger.warning(
+            "RAW_MIDI_DIR (%s) not found; velocity features will default to 0.0.",
+            RAW_MIDI_DIR,
+        )
+
+    code_hash = group_hash(
+        extract_midi_features,
+        extract_velocity_features,
+        _parse_note_value_beats,
+        INSTRUMENTS,
+        SR,
+        has_raw_midis,
+    )
+    key = f"midi_features|{sr}|{segment_duration}|{min_last_duration}|{code_hash}|{','.join(ids)}"
+    cache_path = CACHE_DIR / f"midi_features_{hashlib.sha1(key.encode()).hexdigest()[:16]}.npz"
 
     if use_cache and os.path.exists(cache_path):
         cached = np.load(cache_path, allow_pickle=True)
         return cached["X"], cached["y"], cached["groups"]
 
-    X = []
-    y = []
-    groups = []
-
     segment_length = sr * segment_duration
     min_last_length = sr * min_last_duration
+    npz_path_str = str(npz_path) if npz_path is not None and os.path.exists(npz_path) else None
 
-    for _, row in tqdm(
-        metadata_split.iterrows(),
-        total=len(metadata_split),
-        desc="Processing MIDI labels"
-    ):
-        notes = pd.read_csv(_find_labels_path(labels_dir, row["id"]))
-        raw_notes = _load_raw_notes(row["composer"], row["id"])
+    tasks = [
+        (
+            row["id"],
+            row["composer"],
+            row["work_id"],
+            row["seconds"],
+            labels_dir,
+            sr,
+            segment_length,
+            min_last_length,
+            npz_path_str,
+        )
+        for _, row in metadata_split.iterrows()
+    ]
 
-        total_length = int(row["seconds"] * sr)
+    X, y, groups = [], [], []
+    workers = os.cpu_count() if n_jobs == -1 else max(1, int(n_jobs))
 
-        for start in range(0, total_length, segment_length):
-            end = min(start + segment_length, total_length)
+    if workers > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(
+            max_workers=min(workers, len(tasks)),
+            initializer=_init_midi_npz_worker,
+            initargs=(npz_path_str,),
+        ) as executor:
+            for X_rec, y_rec, g_rec in tqdm(
+                executor.map(_extract_recording_midi_features, tasks),
+                total=len(tasks),
+                desc=f"Processing MIDI labels ({min(workers, len(tasks))} workers)",
+            ):
+                X.extend(X_rec)
+                y.extend(y_rec)
+                groups.extend(g_rec)
+    else:
+        npz_archive = (
+            np.load(npz_path_str, encoding="latin1", allow_pickle=True)
+            if npz_path_str is not None
+            else None
+        )
+        try:
+            for task in tqdm(tasks, total=len(tasks), desc="Processing MIDI labels"):
+                composition_id, composer, work_id, seconds = task[0], task[1], task[2], task[3]
+                notes = _load_notes(labels_dir, composition_id, npz_archive=npz_archive)
+                raw_notes = _load_raw_notes(composer, composition_id)
+                total_length = int(seconds * sr)
 
-            if end - start < min_last_length:
-                continue
+                for start in range(0, total_length, segment_length):
+                    end = min(start + segment_length, total_length)
+                    if end - start < min_last_length:
+                        continue
 
-            segment_notes = notes[
-                (notes["start_time"] >= start) & (notes["start_time"] < end)
-            ]
+                    segment_notes = notes[(notes["start_time"] >= start) & (notes["start_time"] < end)]
+                    if len(segment_notes) < 2:
+                        continue
 
-            if len(segment_notes) < 2:
-                continue
+                    velocity_features = extract_velocity_features(raw_notes, start / sr, end / sr)
+                    X.append(
+                        extract_midi_features(
+                            segment_notes,
+                            window_seconds=(end - start) / sr,
+                            velocity_features=velocity_features,
+                        )
+                    )
+                    y.append(composer)
+                    groups.append(work_id)
+        finally:
+            if npz_archive is not None:
+                npz_archive.close()
 
-            velocity_features = extract_velocity_features(raw_notes, start / sr, end / sr)
-            X.append(extract_midi_features(segment_notes, window_seconds=(end - start) / sr,
-                                            velocity_features=velocity_features))
-            y.append(row["composer"])
-            groups.append(row["work_id"])
-
-    X, y, groups = np.array(X), np.array(y), np.array(groups)
+    X = np.array(X, dtype=np.float32)
+    y = np.array(y)
+    groups = np.array(groups)
 
     if use_cache:
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -201,66 +394,118 @@ def make_midi_dataset(
     return X, y, groups
 
 
+def extract_piano_roll(notes, start_sample, end_sample, sr=SR, fps=10, raw_notes=None):
+    """Build a 3-channel (3, 88, T) piano-roll tensor for one segment:
+      - channel 0: note sustain / activation (0 or 1)
+      - channel 1: note onset (1 at starting frame)
+      - channel 2: normalized velocity in [0, 1] (from raw .mid if available, else 0.5 on active frames)
+    """
+    duration_sec = (end_sample - start_sample) / sr
+    n_frames = max(1, int(round(duration_sec * fps)))
+    roll = np.zeros((3, PIANO_ROLL_N_PITCHES, n_frames), dtype=np.float32)
 
-# CURRENTLY JUST A PLACEHOLDER DUPLICATE - IDEA IS FOR IT TO BE LOAD CHANNELS FOR NN INPUT
+    default_vel = 0.5
+    if raw_notes is not None and len(raw_notes) > 0:
+        start_sec = start_sample / sr
+        end_sec = end_sample / sr
+        mask = (raw_notes[:, 0] >= start_sec) & (raw_notes[:, 0] < end_sec)
+        if np.any(mask):
+            default_vel = float(np.clip(np.mean(raw_notes[mask, 1]) / 127.0, 0.0, 1.0))
+
+    starts = notes["start_time"].to_numpy()
+    ends = notes["end_time"].to_numpy()
+    pitches = notes["note"].to_numpy()
+
+    for s_samp, e_samp, pitch in zip(starts, ends, pitches):
+        p_idx = int(pitch) - PIANO_ROLL_MIN_NOTE
+        if p_idx < 0 or p_idx >= PIANO_ROLL_N_PITCHES:
+            continue
+
+        f_start = int(np.floor(((max(s_samp, start_sample) - start_sample) / sr) * fps))
+        f_end = int(np.ceil(((min(e_samp, end_sample) - start_sample) / sr) * fps))
+        f_start = max(0, min(n_frames - 1, f_start))
+        f_end = max(f_start + 1, min(n_frames, f_end))
+
+        roll[0, p_idx, f_start:f_end] = 1.0
+        if s_samp >= start_sample:
+            roll[1, p_idx, f_start] = 1.0
+        roll[2, p_idx, f_start:f_end] = default_vel
+
+    return roll
+
+
 def make_midi_dataset_nn(
     metadata_split,
     labels_dir,
     sr=SR,
     segment_duration=SEGMENT_DURATION,
     min_last_duration=MIN_LAST_DURATION,
-    use_cache=True
+    fps=10,
+    use_cache=True,
+    npz_path=MUSICNET_NPZ_PATH,
 ):
+    """Build and cache a 4D piano-roll dataset (N, 3, 88, T) for CNN/CRNN MIDI models.
+    Always returns numpy arrays (X, y, groups) on both cache hit and cache miss, with a cache
+    key completely separate from make_midi_dataset()."""
     ids = sorted(metadata_split["id"].astype(str).tolist())
-    with open(__file__, "rb") as f:
-        code_hash = hashlib.sha1(f.read()).hexdigest()[:8]
-    key = f"midi|{sr}|{segment_duration}|{min_last_duration}|{code_hash}|{','.join(ids)}"
-    cache_path = CACHE_DIR / f"{hashlib.sha1(key.encode()).hexdigest    ()[:16]}.npz"
+    has_raw_midis = os.path.isdir(RAW_MIDI_DIR)
+    code_hash = group_hash(
+        extract_piano_roll,
+        PIANO_ROLL_MIN_NOTE,
+        PIANO_ROLL_N_PITCHES,
+        fps,
+        has_raw_midis,
+    )
+    key = f"midi_pianoroll|{sr}|{segment_duration}|{min_last_duration}|{fps}|{code_hash}|{','.join(ids)}"
+    cache_path = CACHE_DIR / f"midi_pianoroll_{hashlib.sha1(key.encode()).hexdigest()[:16]}.npz"
 
     if use_cache and os.path.exists(cache_path):
         cached = np.load(cache_path, allow_pickle=True)
         return cached["X"], cached["y"], cached["groups"]
 
-    X = []
-    y = []
-    groups = []
-
+    X, y, groups = [], [], []
     segment_length = sr * segment_duration
     min_last_length = sr * min_last_duration
+    npz_path_str = str(npz_path) if npz_path is not None and os.path.exists(npz_path) else None
+    npz_archive = (
+        np.load(npz_path_str, encoding="latin1", allow_pickle=True)
+        if npz_path_str is not None
+        else None
+    )
 
-    for _, row in tqdm(
-        metadata_split.iterrows(),
-        total=len(metadata_split),
-        desc="Processing MIDI labels"
-    ):
-        notes = pd.read_csv(_find_labels_path(labels_dir, row["id"]))
-        raw_notes = _load_raw_notes(row["composer"], row["id"])
+    try:
+        for _, row in tqdm(
+            metadata_split.iterrows(),
+            total=len(metadata_split),
+            desc="Processing MIDI piano-rolls",
+        ):
+            notes = _load_notes(labels_dir, row["id"], npz_archive=npz_archive)
+            raw_notes = _load_raw_notes(row["composer"], row["id"])
+            total_length = int(row["seconds"] * sr)
 
-        total_length = int(row["seconds"] * sr)
+            for start in range(0, total_length, segment_length):
+                end = min(start + segment_length, total_length)
+                if end - start < min_last_length:
+                    continue
 
-        for start in range(0, total_length, segment_length):
-            end = min(start + segment_length, total_length)
+                # Include notes sounding inside [start, end), including sustained notes
+                segment_notes = notes[(notes["end_time"] > start) & (notes["start_time"] < end)]
+                if len(segment_notes) < 2:
+                    continue
 
-            if end - start < min_last_length:
-                continue
+                X.append(extract_piano_roll(segment_notes, start, end, sr=sr, fps=fps, raw_notes=raw_notes))
+                y.append(row["composer"])
+                groups.append(row["work_id"])
+    finally:
+        if npz_archive is not None:
+            npz_archive.close()
 
-            segment_notes = notes[
-                (notes["start_time"] >= start) & (notes["start_time"] < end)
-            ]
-
-            if len(segment_notes) < 2:
-                continue
-
-            velocity_features = extract_velocity_features(raw_notes, start / sr, end / sr)
-            X.append(extract_midi_features(segment_notes, window_seconds=(end - start) / sr,
-                                            velocity_features=velocity_features))
-            y.append(row["composer"])
-            groups.append(row["work_id"])
-
-    X, y, groups = np.array(X), np.array(y), np.array(groups)
+    X = np.array(X, dtype=np.float32)
+    y = np.array(y)
+    groups = np.array(groups)
 
     if use_cache:
         os.makedirs(CACHE_DIR, exist_ok=True)
-        np.savez(cache_path, X=X, y=y, groups=groups)
+        np.savez_compressed(cache_path, X=X, y=y, groups=groups)
 
-    return pd.DataFrame(X, columns=midi_feature_names()), y, groups
+    return X, y, groups

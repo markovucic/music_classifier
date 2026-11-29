@@ -18,10 +18,47 @@ from src.model.evaluation import majority_vote_prediction, make_sample_weights
 from src.utils.paths import OUTPUT_DIR
 
 
-def _sample_weight_kwarg(model, sample_weights):
-    estimator = model.steps[-1][1] if isinstance(model, Pipeline) else model
+def _final_estimator(model):
+    return model.steps[-1][1] if isinstance(model, Pipeline) else model
+
+
+def _validate_weighting(model, param_grid=None, use_sample_weights=True):
+    """Guard against silent double-weighting when use_sample_weights=True.
+
+    make_sample_weights() already balances both composer class counts and work lengths.
+    Combining it with estimator class_weight != None multiplies both weights in scikit-learn.
+    """
+    if not use_sample_weights:
+        return
+
+    estimator = _final_estimator(model)
+    class_weight = getattr(estimator, "class_weight", None)
+    if class_weight is not None:
+        raise ValueError(
+            f"Double-weighting conflict: {type(estimator).__name__} sets "
+            f"class_weight={class_weight!r} while use_sample_weights=True already balances "
+            f"classes and work lengths via make_sample_weights(). Leave class_weight unset "
+            f"or pass use_sample_weights=False."
+        )
+
+    for key, vals in (param_grid or {}).items():
+        if key == "class_weight" or key.endswith("__class_weight"):
+            non_none = [v for v in vals if v is not None]
+            if non_none:
+                raise ValueError(
+                    f"Double-weighting conflict: param_grid tunes {key}={non_none!r} while "
+                    f"use_sample_weights=True already balances classes and work lengths. "
+                    f"Pass use_sample_weights=False to tune class_weight instead."
+                )
+
+
+def _fit_kwargs(model, y_train, groups_train, use_sample_weights=True):
+    if not use_sample_weights:
+        return {}
+    estimator = _final_estimator(model)
     if "sample_weight" not in inspect.signature(estimator.fit).parameters:
         return {}
+    sample_weights = make_sample_weights(y_train, groups_train)
     if isinstance(model, Pipeline):
         return {f"{model.steps[-1][0]}__sample_weight": sample_weights}
     return {"sample_weight": sample_weights}
@@ -81,7 +118,7 @@ def get_best_result(results, thresholds=(0.01, 0.05, 0.1, 0.2)):
     return max(candidates, key=lambda r: r[2])
 
 
-def _eval_param_combo(X, y, groups, model, splits, params, le, label_encode):
+def _eval_param_combo(X, y, groups, model, splits, params, le, label_encode, use_sample_weights=True):
     oof_work_true = []
     oof_work_pred = []
 
@@ -97,10 +134,12 @@ def _eval_param_combo(X, y, groups, model, splits, params, le, label_encode):
         if label_encode:
             y_train_fold = le.transform(y_train_fold)
 
-        sample_weights = make_sample_weights(y[train_idx], groups_train)
-
         fold_model = clone(model).set_params(**params)
-        fold_model.fit(X_train_fold, y_train_fold, **_sample_weight_kwarg(fold_model, sample_weights))
+        fold_model.fit(
+            X_train_fold,
+            y_train_fold,
+            **_fit_kwargs(fold_model, y[train_idx], groups_train, use_sample_weights),
+        )
 
         pred = fold_model.predict(X_val_fold)
         if label_encode:
@@ -116,13 +155,15 @@ def _eval_param_combo(X, y, groups, model, splits, params, le, label_encode):
 
 
 def train_classical_model(X, y, groups, model, cv, param_grid=None, randomized_search=False,
-                           count=10, label_encode=False, random_state=RANDOM_STATE, grid_n_jobs=1):
+                           count=10, label_encode=False, random_state=RANDOM_STATE, grid_n_jobs=1,
+                           use_sample_weights=True):
     """Grid/randomized search over param_grid, evaluated with group-aware CV + majority vote
     per combination. Returns (results, best) where results is a list of
     (params, acc, macro_f1) tuples computed over pooled out-of-fold work predictions."""
 
     param_grid = _normalize_param_grid(model, param_grid or {})
     _validate_param_grid(model, param_grid)
+    _validate_weighting(model, param_grid, use_sample_weights=use_sample_weights)
 
     le = None
     if label_encode:
@@ -138,12 +179,16 @@ def train_classical_model(X, y, groups, model, cv, param_grid=None, randomized_s
 
     if grid_n_jobs != 1 and len(params_list) > 1:
         results = Parallel(n_jobs=grid_n_jobs)(
-            delayed(_eval_param_combo)(X, y, groups, model, splits, params, le, label_encode)
+            delayed(_eval_param_combo)(
+                X, y, groups, model, splits, params, le, label_encode, use_sample_weights
+            )
             for params in params_list
         )
     else:
         results = [
-            _eval_param_combo(X, y, groups, model, splits, params, le, label_encode)
+            _eval_param_combo(
+                X, y, groups, model, splits, params, le, label_encode, use_sample_weights
+            )
             for params in params_list
         ]
 
@@ -163,11 +208,16 @@ def train_classical_model(X, y, groups, model, cv, param_grid=None, randomized_s
 
 
 def nested_cv_classical(X, y, groups, model, param_grid, outer_cv, inner_cv,
-                         randomized_search=False, count=10, label_encode=False, grid_n_jobs=1):
+                         randomized_search=False, count=10, label_encode=False, grid_n_jobs=1,
+                         use_sample_weights=True):
     """Nested cross-validation - because of small dataset training size.
     Outer loop = generalization estimate, inner loop (train_classical_model) = tuning.
     Returns (fold_results, all_work_true, all_work_pred):
     fold_results is [(best_params, outer_acc, outer_f1), ...] per outer fold."""
+
+    normalized_grid = _normalize_param_grid(model, param_grid or {})
+    _validate_param_grid(model, normalized_grid)
+    _validate_weighting(model, normalized_grid, use_sample_weights=use_sample_weights)
 
     fold_results = []
     all_work_true = []
@@ -182,15 +232,19 @@ def nested_cv_classical(X, y, groups, model, param_grid, outer_cv, inner_cv,
             X_train, y_train, groups_train, model, inner_cv,
             param_grid=param_grid, randomized_search=randomized_search,
             count=count, label_encode=label_encode, grid_n_jobs=grid_n_jobs,
+            use_sample_weights=use_sample_weights,
         )
         best_params = best[0]
 
         le = LabelEncoder().fit(y_train) if label_encode else None
         y_train_fit = le.transform(y_train) if label_encode else y_train
 
-        sample_weights = make_sample_weights(y_train, groups_train)
         outer_model = clone(model).set_params(**best_params)
-        outer_model.fit(X_train, y_train_fit, **_sample_weight_kwarg(outer_model, sample_weights))
+        outer_model.fit(
+            X_train,
+            y_train_fit,
+            **_fit_kwargs(outer_model, y_train, groups_train, use_sample_weights),
+        )
 
         pred = outer_model.predict(X_test)
         if label_encode:
@@ -233,9 +287,10 @@ def report_metrics(all_work_true, all_work_pred):
     return acc, f1, classification_report
 
 
-def _refit_and_collect(X, y, groups, model, params, cv, label_encode):
+def _refit_and_collect(X, y, groups, model, params, cv, label_encode, use_sample_weights=True):
     """Fit `model` with fixed `params` on each cv fold, collecting out-of-fold work-level
     predictions. Used for the non-nested case, where the same cv also picked the params."""
+    _validate_weighting(model, use_sample_weights=use_sample_weights)
     all_work_true = []
     all_work_pred = []
 
@@ -246,10 +301,13 @@ def _refit_and_collect(X, y, groups, model, params, cv, label_encode):
         X_val, y_val, groups_val = X[val_idx], y[val_idx], groups[val_idx]
 
         y_train_fit = le.transform(y_train) if label_encode else y_train
-        sample_weights = make_sample_weights(y_train, groups_train)
 
         fold_model = clone(model).set_params(**params)
-        fold_model.fit(X_train, y_train_fit, **_sample_weight_kwarg(fold_model, sample_weights))
+        fold_model.fit(
+            X_train,
+            y_train_fit,
+            **_fit_kwargs(fold_model, y_train, groups_train, use_sample_weights),
+        )
 
         pred = fold_model.predict(X_val)
         if label_encode:
@@ -264,17 +322,20 @@ def _refit_and_collect(X, y, groups, model, params, cv, label_encode):
 
 def save_classical_model(model_name, model, X, y, groups, cv, param_grid, fold_results,
                           acc, f1, report, confusion_matrix_fig, randomized_search=False,
-                          count=10, label_encode=False, grid_n_jobs=1):
+                          count=10, label_encode=False, grid_n_jobs=1, use_sample_weights=True):
     """Refits on the FULL dataset to get one deployable model - nested CV's fold_results are
     per-outer-fold best_params (possibly different each fold), not a single answer, so tuning
     is redone once more on everything if a param_grid was given. Saves that model plus this
     run's metrics/plot under output/{model_name}_{hash}/."""
 
+    normalized_grid = _normalize_param_grid(model, param_grid or {})
+    _validate_weighting(model, normalized_grid, use_sample_weights=use_sample_weights)
+
     if param_grid:
         _, best = train_classical_model(
             X, y, groups, model, cv, param_grid=param_grid,
             randomized_search=randomized_search, count=count, label_encode=label_encode,
-            grid_n_jobs=grid_n_jobs,
+            grid_n_jobs=grid_n_jobs, use_sample_weights=use_sample_weights,
         )
         best_params = best[0]
     else:
@@ -282,15 +343,19 @@ def save_classical_model(model_name, model, X, y, groups, cv, param_grid, fold_r
 
     le = LabelEncoder().fit(y) if label_encode else None
     y_fit = le.transform(y) if label_encode else y
-    sample_weights = make_sample_weights(y, groups)
 
     final_model = clone(model).set_params(**best_params)
-    final_model.fit(X, y_fit, **_sample_weight_kwarg(final_model, sample_weights))
+    final_model.fit(
+        X,
+        y_fit,
+        **_fit_kwargs(final_model, y, groups, use_sample_weights),
+    )
 
     run_key = {
         "model": type(final_model).__name__,
         "param_grid": {k: list(v) for k, v in (param_grid or {}).items()},
         "cv_splits": getattr(cv, "n_splits", None),
+        "use_sample_weights": use_sample_weights,
         "n_samples": int(len(X)),
         "n_features": int(X.shape[1]),
     }
@@ -322,7 +387,7 @@ def save_classical_model(model_name, model, X, y, groups, cv, param_grid, fold_r
 
 def run_classical_train_pipeline(model_name, X, y, groups, model, cv, param_grid=None, outer_cv=None,
                   randomized_search=False, count=10, label_encode=False, save_model=True,
-                  grid_n_jobs=1):
+                  grid_n_jobs=1, use_sample_weights=True):
     """Full classical model training pipeline.
     Evaluates the model with cross-validation. If supplied - runs hyperparameter search,
     in that case performing nested cross-validation, then prints the report and plots the confusion
@@ -335,6 +400,10 @@ def run_classical_train_pipeline(model_name, X, y, groups, model, cv, param_grid
     the scaler then gets refit on each fold's train split automatically,
     never touching that fold's validation data.
 
+    Class and work-length balancing is controlled in one place via use_sample_weights=True
+    (using make_sample_weights). Combining use_sample_weights=True with a non-None estimator
+    class_weight raises ValueError to prevent silent double-weighting.
+
     If save_model=True, refits on the full dataset and saves the model + metrics + confusion
     matrix under output/{model_name}_{hash}/ (see save_classical_model)."""
 
@@ -344,21 +413,25 @@ def run_classical_train_pipeline(model_name, X, y, groups, model, cv, param_grid
     if outer_cv is not None and param_grid is None:
         raise ValueError("param_grid must not be empty when performing hyperparameter tuning")
 
+    normalized_grid = _normalize_param_grid(model, param_grid or {})
+    _validate_weighting(model, normalized_grid, use_sample_weights=use_sample_weights)
+
     if outer_cv is not None:
         fold_results, all_work_true, all_work_pred = nested_cv_classical(
             X, y, groups, model, param_grid, outer_cv, cv,
             randomized_search=randomized_search, count=count, label_encode=label_encode,
-            grid_n_jobs=grid_n_jobs,
+            grid_n_jobs=grid_n_jobs, use_sample_weights=use_sample_weights,
         )
     else:
         _, best = train_classical_model(
             X, y, groups, model, cv, param_grid=param_grid,
             randomized_search=randomized_search, count=count, label_encode=label_encode,
-            grid_n_jobs=grid_n_jobs,
+            grid_n_jobs=grid_n_jobs, use_sample_weights=use_sample_weights,
         )
         fold_results = [best]
         all_work_true, all_work_pred = _refit_and_collect(
-            X, y, groups, model, best[0], cv, label_encode
+            X, y, groups, model, best[0], cv, label_encode,
+            use_sample_weights=use_sample_weights,
         )
 
     acc, f1, report = report_metrics(all_work_true, all_work_pred)
@@ -381,7 +454,7 @@ def run_classical_train_pipeline(model_name, X, y, groups, model, cv, param_grid
         run_dir = save_classical_model(
             model_name, model, X, y, groups, cv, param_grid, fold_results, acc, f1, report,
             disp.figure_, randomized_search=randomized_search, count=count, label_encode=label_encode,
-            grid_n_jobs=grid_n_jobs,
+            grid_n_jobs=grid_n_jobs, use_sample_weights=use_sample_weights,
         )
 
     plt.tight_layout()

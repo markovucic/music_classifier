@@ -50,20 +50,16 @@ As a potential extension, a richer dataset with more compositions and composers 
 
 Handcrafted features are extracted from the audio signal, including:
 
-- MFCC coefficients,
-- chroma features,
-- spectral contrast,
+- MFCC coefficients (13 coefficients, mean and standard deviation),
+- delta-MFCC (standard deviation of the first 8 coefficients),
+- spectral contrast (7 bands, mean and standard deviation),
 - spectral centroid,
 - spectral bandwidth,
-- spectral rolloff,
-- tonnetz,
-- delta-MFCC,
-- spectral flatness,
-- zero-crossing rate,
+- RMS energy,
 - tempo and onset features,
 - harmonic/percussive features.
 
-The total number of audio features used is approximately **147**.
+The initial feature set contained **147 features** (including 20 MFCCs, full delta-MFCCs, chroma, tonnetz, spectral rolloff, spectral flatness, and zero-crossing rate). Based on feature importance analysis and collinearity reduction for the small dataset size, it was pruned down to **59 features**.
 
 Models evaluated on these representations include:
 

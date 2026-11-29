@@ -1,5 +1,6 @@
 import json
 import hashlib
+import random
 
 import joblib
 import numpy as np
@@ -12,8 +13,25 @@ from sklearn.preprocessing import LabelEncoder, StandardScaler
 from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold, StratifiedKFold
 
 from src.config import N_SPLITS, RANDOM_STATE
+from src.model.classical_model import get_best_result
 from src.model.evaluation import make_sample_weights, majority_vote_prediction, soft_vote_predictions, split_by_work
 from src.utils.paths import OUTPUT_DIR
+
+
+def _set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _make_class_weights(y_encoded, n_classes, device):
+    counts = np.bincount(y_encoded, minlength=n_classes).astype(np.float64)
+    weights = np.where(counts > 0, 1.0 / np.maximum(counts, 1.0), 0.0)
+    if weights.sum() > 0:
+        weights *= n_classes / weights.sum()
+    return torch.tensor(weights, dtype=torch.float32, device=device)
 
 
 def _spec_augment(x, freq_mask=20, time_mask=40, n_freq_masks=1, n_time_masks=1):
@@ -323,37 +341,11 @@ def train_and_evaluate_feature_model(
     return model, history
 
 
-def cross_validate_feature_model(
-    model_class,
-    X,
-    y,
-    groups=None,
-    *,
-    n_splits=N_SPLITS,
-    epochs=20,
-    batch_size=64,
-    learning_rate=1e-3,
-    weight_decay=0.0,
-    random_state=RANDOM_STATE,
-    device=None,
-    print_every=5,
-    show_plots=True,
-):
-    """Train a fully connected network per fold and report held-out results.
-
-    model_class must accept input_size and num_classes. X is a 2D feature matrix;
-    y contains unencoded labels. With groups, use StratifiedGroupKFold and majority
-    voting to score one prediction per work.
-
-    Return fold_results (indices, histories, accuracy and macro F1), mean scores,
-    decoded held-out y_true/y_pred, class names, and a classification report.
-    """
+def _validate_feature_inputs(X, y, groups=None):
     X = np.asarray(X)
     y = np.asarray(y)
     if X.ndim != 2 or y.ndim != 1 or len(X) != len(y) or len(y) == 0:
         raise ValueError("X must be a non-empty 2D matrix with one label per row")
-    if epochs < 1 or batch_size < 1 or print_every < 1:
-        raise ValueError("epochs, batch_size and print_every must be positive")
 
     if groups is not None:
         groups = np.asarray(groups)
@@ -363,9 +355,134 @@ def cross_validate_feature_model(
             if len(np.unique(y[groups == work_id])) != 1:
                 raise ValueError(f"Work {work_id!r} has more than one class label")
 
+    return X, y, groups
+
+
+def _fit_and_predict_feature_fold(
+    model_class,
+    X,
+    y,
+    y_encoded,
+    groups,
+    train_idx,
+    val_idx,
+    n_classes,
+    *,
+    model_kwargs=None,
+    epochs=20,
+    batch_size=64,
+    learning_rate=1e-3,
+    weight_decay=0.0,
+    label_smoothing=0.0,
+    class_balanced=True,
+    aggregation="soft",
+    device="cpu",
+    print_every=5,
+    seed=RANDOM_STATE,
+):
+    _set_seed(seed)
+
+    scaler = StandardScaler()
+    X_train = scaler.fit_transform(X[train_idx])
+    X_val = scaler.transform(X[val_idx])
+    y_train, y_val = y_encoded[train_idx], y_encoded[val_idx]
+
+    train_dataset = TensorDataset(
+        torch.tensor(X_train, dtype=torch.float32),
+        torch.tensor(y_train, dtype=torch.long),
+    )
+
+    if groups is not None and class_balanced:
+        sample_weights = make_sample_weights(y[train_idx], groups[train_idx])
+        generator = torch.Generator()
+        generator.manual_seed(seed)
+        sampler = WeightedRandomSampler(
+            sample_weights,
+            num_samples=len(sample_weights),
+            replacement=True,
+            generator=generator,
+        )
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, sampler=sampler)
+        criterion = torch.nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    else:
+        generator = torch.Generator()
+        generator.manual_seed(seed)
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, generator=generator)
+        loss_weights = _make_class_weights(y_train, n_classes, device) if class_balanced else None
+        criterion = torch.nn.CrossEntropyLoss(weight=loss_weights, label_smoothing=label_smoothing)
+
+    model = model_class(
+        input_size=X.shape[1],
+        num_classes=n_classes,
+        **(model_kwargs or {}),
+    ).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+
+    model, history = train_and_evaluate_feature_model(
+        model=model,
+        train_loader=train_loader,
+        X_val=X_val,
+        y_val=y_val,
+        criterion=criterion,
+        optimizer=optimizer,
+        device=device,
+        epochs=epochs,
+        print_every=print_every,
+    )
+
+    model.eval()
+    with torch.no_grad():
+        logits = model(torch.tensor(X_val, dtype=torch.float32, device=device))
+        probs = torch.softmax(logits, dim=1).cpu().numpy()
+        predictions = probs.argmax(axis=1)
+
+    if groups is not None:
+        if aggregation == "soft":
+            fold_true, fold_pred = soft_vote_predictions(
+                y_val, probs, groups[val_idx], np.arange(n_classes)
+            )
+        else:
+            fold_true, fold_pred = majority_vote_prediction(y_val, predictions, groups[val_idx])
+    else:
+        fold_true, fold_pred = y_val, predictions
+
+    return fold_true, fold_pred, history, model
+
+
+def cross_validate_feature_model(
+    model_class,
+    X,
+    y,
+    groups=None,
+    *,
+    model_kwargs=None,
+    n_splits=N_SPLITS,
+    epochs=20,
+    batch_size=64,
+    learning_rate=1e-3,
+    weight_decay=0.0,
+    label_smoothing=0.0,
+    class_balanced=True,
+    aggregation="soft",
+    random_state=RANDOM_STATE,
+    device=None,
+    print_every=5,
+    show_plots=True,
+):
+    """Train a fully connected network per fold and report held-out results.
+
+    model_class must accept input_size and num_classes. X is a 2D feature matrix;
+    y contains unencoded labels. With groups, use StratifiedGroupKFold and work-level
+    aggregation (soft-vote or majority-vote) to score one prediction per work.
+    """
+    X, y, groups = _validate_feature_inputs(X, y, groups)
+    if epochs < 1 or batch_size < 1 or print_every < 1:
+        raise ValueError("epochs, batch_size and print_every must be positive")
+
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     label_encoder = LabelEncoder()
     y_encoded = label_encoder.fit_transform(y)
+    n_classes = len(label_encoder.classes_)
     splitter_class = StratifiedGroupKFold if groups is not None else StratifiedKFold
     splitter = splitter_class(n_splits=n_splits, shuffle=True, random_state=random_state)
     splits = splitter.split(X, y_encoded, groups) if groups is not None else splitter.split(X, y_encoded)
@@ -377,48 +494,29 @@ def cross_validate_feature_model(
 
     for fold, (train_idx, val_idx) in enumerate(splits, start=1):
         print(f"\n========== FOLD {fold} ==========")
-        scaler = StandardScaler()
-        X_train = scaler.fit_transform(X[train_idx])
-        X_val = scaler.transform(X[val_idx])
-        y_train, y_val = y_encoded[train_idx], y_encoded[val_idx]
-
-        train_dataset = TensorDataset(
-            torch.tensor(X_train, dtype=torch.float32),
-            torch.tensor(y_train, dtype=torch.long),
-        )
-        if groups is not None:
-            sample_weights = make_sample_weights(y[train_idx], groups[train_idx])
-            sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
-            train_loader = DataLoader(train_dataset, batch_size=batch_size, sampler=sampler)
-        else:
-            train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-        model = model_class(input_size=X.shape[1], num_classes=len(label_encoder.classes_)).to(device)
-        criterion = torch.nn.CrossEntropyLoss()
-        optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
-
-        model, history = train_and_evaluate_feature_model(
-            model=model,
-            train_loader=train_loader,
-            X_val=X_val,
-            y_val=y_val,
-            criterion=criterion,
-            optimizer=optimizer,
-            device=device,
+        fold_true, fold_pred, history, _ = _fit_and_predict_feature_fold(
+            model_class,
+            X,
+            y,
+            y_encoded,
+            groups,
+            train_idx,
+            val_idx,
+            n_classes,
+            model_kwargs=model_kwargs,
             epochs=epochs,
+            batch_size=batch_size,
+            learning_rate=learning_rate,
+            weight_decay=weight_decay,
+            label_smoothing=label_smoothing,
+            class_balanced=class_balanced,
+            aggregation=aggregation,
+            device=device,
             print_every=print_every,
+            seed=random_state + fold,
         )
         if show_plots:
             plot_training_history(history, fold=fold)
-
-        model.eval()
-        with torch.no_grad():
-            logits = model(torch.tensor(X_val, dtype=torch.float32, device=device))
-            predictions = logits.argmax(dim=1).cpu().numpy()
-
-        if groups is not None:
-            fold_true, fold_pred = majority_vote_prediction(y_val, predictions, groups[val_idx])
-        else:
-            fold_true, fold_pred = y_val, predictions
 
         accuracy = metrics.accuracy_score(fold_true, fold_pred)
         macro_f1 = metrics.f1_score(fold_true, fold_pred, average="macro", zero_division=0)
@@ -438,12 +536,14 @@ def cross_validate_feature_model(
     y_pred = label_encoder.inverse_transform(np.asarray(all_pred, dtype=int))
     mean_accuracy = float(np.mean([r["accuracy"] for r in fold_results]))
     mean_macro_f1 = float(np.mean([r["macro_f1"] for r in fold_results]))
+    overall_accuracy = float(metrics.accuracy_score(y_true, y_pred))
+    overall_macro_f1 = float(metrics.f1_score(y_true, y_pred, average="macro", zero_division=0))
     report = metrics.classification_report(
         y_true, y_pred, labels=label_encoder.classes_, output_dict=True, zero_division=0,
     )
-    print("\n========== UKUPNI REZULTATI ==========")
-    print(f"Mean accuracy: {mean_accuracy:.4f}")
-    print(f"Mean macro F1: {mean_macro_f1:.4f}")
+    print("\n========== OVERALL RESULTS ==========")
+    print(f"Overall work accuracy: {overall_accuracy:.4f} (mean fold: {mean_accuracy:.4f})")
+    print(f"Overall work macro F1: {overall_macro_f1:.4f} (mean fold: {mean_macro_f1:.4f})")
     print(metrics.classification_report(y_true, y_pred, labels=label_encoder.classes_, zero_division=0))
 
     if show_plots:
@@ -460,6 +560,194 @@ def cross_validate_feature_model(
         "fold_results": fold_results,
         "mean_accuracy": mean_accuracy,
         "mean_macro_f1": mean_macro_f1,
+        "overall_accuracy": overall_accuracy,
+        "overall_macro_f1": overall_macro_f1,
+        "y_true": y_true,
+        "y_pred": y_pred,
+        "classification_report": report,
+    }
+
+
+def nested_cv_feature_model(
+    candidates,
+    X,
+    y,
+    groups=None,
+    *,
+    outer_splits=N_SPLITS,
+    inner_splits=4,
+    random_state=RANDOM_STATE,
+    device=None,
+    aggregation="soft",
+    class_balanced=True,
+    show_plots=True,
+    title="Feature NN — nested cross-validation",
+):
+    """Nested cross-validation for selecting among candidate NN architectures/hyperparameters.
+
+    Each entry in `candidates` is a dict containing at least:
+      - name: str
+      - model_class: nn.Module subclass taking (input_size, num_classes, **model_kwargs)
+    Optional keys: model_kwargs, epochs, batch_size, learning_rate, weight_decay, label_smoothing.
+
+    Outer folds estimate generalization without model-selection leakage; inner folds choose
+    the best candidate per outer fold using pooled inner out-of-fold work metrics.
+    """
+    if not candidates:
+        raise ValueError("candidates must be a non-empty list of candidate model configs")
+
+    X, y, groups = _validate_feature_inputs(X, y, groups)
+    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    label_encoder = LabelEncoder()
+    y_encoded = label_encoder.fit_transform(y)
+    n_classes = len(label_encoder.classes_)
+
+    splitter_class = StratifiedGroupKFold if groups is not None else StratifiedKFold
+    outer_cv = splitter_class(n_splits=outer_splits, shuffle=True, random_state=random_state)
+    inner_cv = splitter_class(n_splits=inner_splits, shuffle=True, random_state=random_state)
+
+    outer_iter = (
+        outer_cv.split(X, y_encoded, groups)
+        if groups is not None
+        else outer_cv.split(X, y_encoded)
+    )
+
+    print(f"\nNested CV ({outer_splits} outer x {inner_splits} inner) | {len(candidates)} candidates | device: {device}")
+    print("Classes:", label_encoder.classes_)
+
+    fold_results = []
+    all_true, all_pred = [], []
+
+    for outer_fold, (train_idx, test_idx) in enumerate(outer_iter, start=1):
+        print(f"\n========== OUTER FOLD {outer_fold}/{outer_splits} ==========")
+        X_outer_train = X[train_idx]
+        y_outer_train = y[train_idx]
+        y_enc_outer_train = y_encoded[train_idx]
+        groups_outer_train = groups[train_idx] if groups is not None else None
+
+        inner_summary = []
+        for cand_idx, cand in enumerate(candidates):
+            inner_iter = (
+                inner_cv.split(X_outer_train, y_enc_outer_train, groups_outer_train)
+                if groups_outer_train is not None
+                else inner_cv.split(X_outer_train, y_enc_outer_train)
+            )
+            inner_true, inner_pred = [], []
+            epochs = cand.get("epochs", 20)
+            for inner_fold, (in_tr, in_va) in enumerate(inner_iter, start=1):
+                ft, fp, _, _ = _fit_and_predict_feature_fold(
+                    cand["model_class"],
+                    X_outer_train,
+                    y_outer_train,
+                    y_enc_outer_train,
+                    groups_outer_train,
+                    in_tr,
+                    in_va,
+                    n_classes,
+                    model_kwargs=cand.get("model_kwargs"),
+                    epochs=epochs,
+                    batch_size=cand.get("batch_size", 64),
+                    learning_rate=cand.get("learning_rate", 1e-3),
+                    weight_decay=cand.get("weight_decay", 0.0),
+                    label_smoothing=cand.get("label_smoothing", 0.0),
+                    class_balanced=class_balanced,
+                    aggregation=aggregation,
+                    device=device,
+                    print_every=epochs + 1,
+                    seed=random_state + outer_fold * 1000 + cand_idx * 10 + inner_fold,
+                )
+                inner_true.extend(ft)
+                inner_pred.extend(fp)
+
+            in_acc = float(metrics.accuracy_score(inner_true, inner_pred))
+            in_f1 = float(metrics.f1_score(inner_true, inner_pred, average="macro", zero_division=0))
+            inner_summary.append((cand, in_acc, in_f1))
+            print(f"  [inner] {cand['name']}: accuracy={in_acc:.4f}, macro_f1={in_f1:.4f}")
+
+        best_cand, best_in_acc, best_in_f1 = get_best_result(inner_summary)
+        print(f"  -> Selected: {best_cand['name']} (inner acc={best_in_acc:.4f}, macro_f1={best_in_f1:.4f})")
+
+        best_epochs = best_cand.get("epochs", 20)
+        outer_true, outer_pred, history, _ = _fit_and_predict_feature_fold(
+            best_cand["model_class"],
+            X,
+            y,
+            y_encoded,
+            groups,
+            train_idx,
+            test_idx,
+            n_classes,
+            model_kwargs=best_cand.get("model_kwargs"),
+            epochs=best_epochs,
+            batch_size=best_cand.get("batch_size", 64),
+            learning_rate=best_cand.get("learning_rate", 1e-3),
+            weight_decay=best_cand.get("weight_decay", 0.0),
+            label_smoothing=best_cand.get("label_smoothing", 0.0),
+            class_balanced=class_balanced,
+            aggregation=aggregation,
+            device=device,
+            print_every=max(1, best_epochs // 4),
+            seed=random_state + outer_fold * 10000,
+        )
+
+        outer_acc = float(metrics.accuracy_score(outer_true, outer_pred))
+        outer_f1 = float(metrics.f1_score(outer_true, outer_pred, average="macro", zero_division=0))
+        print(f"  -> Outer fold {outer_fold}: accuracy={outer_acc:.4f}, macro_f1={outer_f1:.4f}")
+
+        fold_results.append({
+            "fold": outer_fold,
+            "best_candidate": best_cand["name"],
+            "inner_accuracy": best_in_acc,
+            "inner_macro_f1": best_in_f1,
+            "inner_results": [
+                {"name": c["name"], "accuracy": a, "macro_f1": f}
+                for c, a, f in inner_summary
+            ],
+            "accuracy": outer_acc,
+            "macro_f1": outer_f1,
+            "history": history,
+        })
+        all_true.extend(outer_true)
+        all_pred.extend(outer_pred)
+
+        if show_plots:
+            plot_training_history(history, fold=outer_fold)
+
+    y_true = label_encoder.inverse_transform(np.asarray(all_true, dtype=int))
+    y_pred = label_encoder.inverse_transform(np.asarray(all_pred, dtype=int))
+    overall_accuracy = float(metrics.accuracy_score(y_true, y_pred))
+    overall_macro_f1 = float(metrics.f1_score(y_true, y_pred, average="macro", zero_division=0))
+    mean_accuracy = float(np.mean([r["accuracy"] for r in fold_results]))
+    std_accuracy = float(np.std([r["accuracy"] for r in fold_results]))
+    mean_macro_f1 = float(np.mean([r["macro_f1"] for r in fold_results]))
+    std_macro_f1 = float(np.std([r["macro_f1"] for r in fold_results]))
+    report = metrics.classification_report(
+        y_true, y_pred, labels=label_encoder.classes_, output_dict=True, zero_division=0,
+    )
+
+    print("\n========== NESTED CV OVERALL RESULTS ==========")
+    print("Selected per fold:", [r["best_candidate"] for r in fold_results])
+    print(f"Overall work accuracy: {overall_accuracy:.4f} (fold mean: {mean_accuracy:.4f} ± {std_accuracy:.4f})")
+    print(f"Overall work macro F1: {overall_macro_f1:.4f} (fold mean: {mean_macro_f1:.4f} ± {std_macro_f1:.4f})")
+    print(metrics.classification_report(y_true, y_pred, labels=label_encoder.classes_, zero_division=0))
+
+    if show_plots:
+        metrics.ConfusionMatrixDisplay.from_predictions(
+            y_true, y_pred, labels=label_encoder.classes_, normalize="true",
+        )
+        plt.title(title)
+        plt.tight_layout()
+        plt.show()
+
+    return {
+        "classes": label_encoder.classes_,
+        "fold_results": fold_results,
+        "overall_accuracy": overall_accuracy,
+        "overall_macro_f1": overall_macro_f1,
+        "mean_accuracy": mean_accuracy,
+        "std_accuracy": std_accuracy,
+        "mean_macro_f1": mean_macro_f1,
+        "std_macro_f1": std_macro_f1,
         "y_true": y_true,
         "y_pred": y_pred,
         "classification_report": report,

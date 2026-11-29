@@ -21,7 +21,7 @@ def extract_power(segment):
     return magnitude, power
 
 
-def extract_mfcc_matrix(power, sr):
+def extract_mel_spectrogram(power, sr):
     mel = librosa.feature.melspectrogram(
         S=power,
         sr=sr,
@@ -32,6 +32,13 @@ def extract_mfcc_matrix(power, sr):
         mel,
         ref=np.max
     )
+
+    return mel, mel_db
+
+
+def extract_mfcc_matrix(power, sr, mel_db=None):
+    if mel_db is None:
+        _, mel_db = extract_mel_spectrogram(power, sr)
 
     mfcc = librosa.feature.mfcc(
         S=mel_db,
@@ -124,13 +131,19 @@ def extract_zero_crossing_rate(segment):
     return np.mean(zcr), np.std(zcr)
 
 
-def extract_tempo_onset(segment, sr):
-
-    onset_env = librosa.onset.onset_strength(
-        y=segment,
-        sr=sr,
-        hop_length=HOP_LENGTH
-    )
+def extract_tempo_onset(segment, sr, mel_db=None):
+    if mel_db is not None:
+        onset_env = librosa.onset.onset_strength(
+            S=mel_db,
+            sr=sr,
+            hop_length=HOP_LENGTH
+        )
+    else:
+        onset_env = librosa.onset.onset_strength(
+            y=segment,
+            sr=sr,
+            hop_length=HOP_LENGTH
+        )
     tempo = librosa.feature.tempo(
         onset_envelope=onset_env,
         sr=sr,
@@ -139,12 +152,14 @@ def extract_tempo_onset(segment, sr):
     return tempo, np.mean(onset_env), np.std(onset_env)
 
 
-def extract_harmonic_percussive_ratio(segment):
+def extract_harmonic_percussive_ratio(segment, mel_power=None):
+    if mel_power is not None:
+        harmonic, percussive = librosa.decompose.hpss(np.sqrt(mel_power))
+    else:
+        harmonic, percussive = librosa.effects.hpss(segment)
 
-    harmonic, percussive = librosa.effects.hpss(segment)
-
-    harmonic_rms = np.sqrt(np.mean(harmonic ** 2))
-    percussive_rms = np.sqrt(np.mean(percussive ** 2))
+    harmonic_rms = float(np.sqrt(np.mean(harmonic ** 2)))
+    percussive_rms = float(np.sqrt(np.mean(percussive ** 2)))
 
     harmonic_ratio = harmonic_rms / (harmonic_rms + percussive_rms + 1e-10)
 
@@ -175,13 +190,13 @@ CONTEXT_REQUIREMENTS = {
     "flatness": {"magnitude"},
     "zcr": set(),
     "rms": {"magnitude"},
-    "tempo_onset": set(),
-    "harmonic_percussive": set(),
+    "tempo_onset": {"mel"},
+    "harmonic_percussive": {"mel"},
 }
 
 
 def _build_context(segment, sr, needed_groups=None):
-    """Shared intermediates (STFT/MFCC matrix/chroma), computed lazily: only what
+    """Shared intermediates (STFT/Mel/MFCC/chroma), computed lazily: only what
     needed_groups actually requires"""
     if needed_groups is None:
         needed_groups = FEATURE_REGISTRY.keys()
@@ -192,13 +207,18 @@ def _build_context(segment, sr, needed_groups=None):
 
     ctx = {"segment": segment, "sr": sr}
 
-    if needed_keys & {"magnitude", "mfcc_matrix", "chroma"}:
+    if needed_keys & {"magnitude", "mel", "mfcc_matrix", "chroma"}:
         magnitude, power = extract_power(segment)
         ctx["magnitude"] = magnitude
         ctx["power"] = power
 
+    if needed_keys & {"mel", "mfcc_matrix"}:
+        mel_power, mel_db = extract_mel_spectrogram(ctx["power"], sr)
+        ctx["mel_power"] = mel_power
+        ctx["mel_db"] = mel_db
+
     if "mfcc_matrix" in needed_keys:
-        ctx["mfcc_matrix"] = extract_mfcc_matrix(ctx["power"], sr)
+        ctx["mfcc_matrix"] = extract_mfcc_matrix(ctx["power"], sr, mel_db=ctx["mel_db"])
 
     if "chroma" in needed_keys:
         chroma, _, _ = extract_chroma(ctx["power"], sr)
@@ -216,12 +236,12 @@ def _mfcc_names():
 
 
 def _mfcc_delta_values(ctx):
-    mean, std = extract_mfcc_delta(ctx["mfcc_matrix"])
-    return np.concatenate([mean[:N_MFCC_DELTA], std[:N_MFCC_DELTA]])
+    _, std = extract_mfcc_delta(ctx["mfcc_matrix"])
+    return std[:N_MFCC_DELTA]
 
 
 def _mfcc_delta_names():
-    return [f"mfcc{i}_delta_mean" for i in range(N_MFCC_DELTA)] + [f"mfcc{i}_delta_std" for i in range(N_MFCC_DELTA)]
+    return [f"mfcc{i}_delta_std" for i in range(N_MFCC_DELTA)]
 
 
 def _chroma_values(ctx):
@@ -275,11 +295,11 @@ def _rms_values(ctx):
 
 
 def _tempo_onset_values(ctx):
-    return np.array(extract_tempo_onset(ctx["segment"], ctx["sr"]))
+    return np.array(extract_tempo_onset(ctx["segment"], ctx["sr"], mel_db=ctx["mel_db"]))
 
 
 def _harmonic_percussive_values(ctx):
-    return np.array(extract_harmonic_percussive_ratio(ctx["segment"]))
+    return np.array(extract_harmonic_percussive_ratio(ctx["segment"], mel_power=ctx["mel_power"]))
 
 
 # one row per feature group: (values_fn, names_fn)
@@ -292,32 +312,33 @@ FEATURE_REGISTRY = {
     # "tonnetz": (_tonnetz_values, _tonnetz_names),
     "centroid": (_centroid_values, lambda: ["centroid_mean", "centroid_std"]),
     "bandwidth": (_bandwidth_values, lambda: ["bandwidth_mean", "bandwidth_std"]),
-    "rolloff": (_rolloff_values, lambda: ["rolloff_mean", "rolloff_std"]),
+    # collinear with spectral centroid on acoustic classical audio - disabled to keep feature count compact
+    # "rolloff": (_rolloff_values, lambda: ["rolloff_mean", "rolloff_std"]),
     "contrast": (_contrast_values, _contrast_names),
     # "flatness": (_flatness_values, lambda: ["flatness_mean", "flatness_std"]),
-    "zcr": (_zcr_values, lambda: ["zcr_mean", "zcr_std"]),
+    # "zcr": (_zcr_values, lambda: ["zcr_mean", "zcr_std"]),
     "rms": (_rms_values, lambda: ["rms_mean", "rms_std"]),
     "tempo_onset": (_tempo_onset_values, lambda: ["tempo", "onset_mean", "onset_std"]),
     "harmonic_percussive": (_harmonic_percussive_values, lambda: ["harmonic_ratio", "percussive_rms"]),
 }
 
 
-# every function each group's value transitively depends on - a change to ANY of them must
-# invalidate that group's cache (e.g. tonnetz depends on extract_chroma, not just extract_tonnetz)
+# every function and constant each group's value transitively depends on - a change to ANY of them
+# must invalidate that group's cache (e.g. tonnetz depends on extract_chroma, not just extract_tonnetz)
 GROUP_DEPENDENCIES = {
-    "mfcc": (extract_power, extract_mfcc_matrix, _mfcc_values, N_MFCC),
-    "mfcc_delta": (extract_power, extract_mfcc_matrix, extract_mfcc_delta, _mfcc_delta_values, N_MFCC_DELTA),
-    "chroma": (extract_power, extract_chroma, _chroma_values),
-    "tonnetz": (extract_power, extract_chroma, extract_tonnetz, _tonnetz_values),
-    "centroid": (extract_power, extract_spectral_centroid, _centroid_values),
-    "bandwidth": (extract_power, extract_spectral_bandwidth, _bandwidth_values),
-    "rolloff": (extract_power, extract_spectral_rollof, _rolloff_values),
-    "contrast": (extract_power, extract_spectral_contrast, _contrast_values),
-    "flatness": (extract_power, extract_spectral_flatness, _flatness_values),
-    "zcr": (extract_zero_crossing_rate, _zcr_values),
-    "rms": (extract_power, extract_rms, _rms_values),
-    "tempo_onset": (extract_tempo_onset, _tempo_onset_values),
-    "harmonic_percussive": (extract_harmonic_percussive_ratio, _harmonic_percussive_values),
+    "mfcc": (extract_power, extract_mel_spectrogram, extract_mfcc_matrix, _mfcc_values, N_FFT, HOP_LENGTH, N_MFCC),
+    "mfcc_delta": (extract_power, extract_mel_spectrogram, extract_mfcc_matrix, extract_mfcc_delta, _mfcc_delta_values, N_FFT, HOP_LENGTH, N_MFCC, N_MFCC_DELTA),
+    "chroma": (extract_power, extract_chroma, _chroma_values, N_FFT, HOP_LENGTH),
+    "tonnetz": (extract_power, extract_chroma, extract_tonnetz, _tonnetz_values, N_FFT, HOP_LENGTH),
+    "centroid": (extract_power, extract_spectral_centroid, _centroid_values, N_FFT, HOP_LENGTH),
+    "bandwidth": (extract_power, extract_spectral_bandwidth, _bandwidth_values, N_FFT, HOP_LENGTH),
+    "rolloff": (extract_power, extract_spectral_rollof, _rolloff_values, N_FFT, HOP_LENGTH),
+    "contrast": (extract_power, extract_spectral_contrast, _contrast_values, N_FFT, HOP_LENGTH),
+    "flatness": (extract_power, extract_spectral_flatness, _flatness_values, N_FFT, HOP_LENGTH),
+    "zcr": (extract_zero_crossing_rate, _zcr_values, N_FFT, HOP_LENGTH),
+    "rms": (extract_power, extract_rms, _rms_values, N_FFT, HOP_LENGTH),
+    "tempo_onset": (extract_power, extract_mel_spectrogram, extract_tempo_onset, _tempo_onset_values, N_FFT, HOP_LENGTH),
+    "harmonic_percussive": (extract_power, extract_mel_spectrogram, extract_harmonic_percussive_ratio, _harmonic_percussive_values, N_FFT, HOP_LENGTH),
 }
 
 

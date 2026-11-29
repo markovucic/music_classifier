@@ -7,9 +7,11 @@ import joblib
 import numpy as np
 from matplotlib import pyplot as plt
 from sklearn import metrics
+from sklearn.base import clone
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder
 
+from src.config import RANDOM_STATE
 from src.model.evaluation import majority_vote_prediction, make_sample_weights
 from src.utils.paths import OUTPUT_DIR
 
@@ -42,9 +44,10 @@ def _validate_param_grid(model, param_grid):
         )
 
 
-def get_random_search_params(param_distributions, count):
+def get_random_search_params(param_distributions, count, random_state=RANDOM_STATE):
+    rng = random.Random(random_state)
     return [
-        {param: random.choice(vals) for param, vals in param_distributions.items()}
+        {param: rng.choice(vals) for param, vals in param_distributions.items()}
         for _ in range(count)
     ]
 
@@ -74,10 +77,10 @@ def get_best_result(results, thresholds=(0.01, 0.05, 0.1, 0.2)):
 
 
 def train_classical_model(X, y, groups, model, cv, param_grid=None, randomized_search=False,
-                           count=10, label_encode=False):
+                           count=10, label_encode=False, random_state=RANDOM_STATE):
     """Grid/randomized search over param_grid, evaluated with group-aware CV + majority vote
     per combination. Returns (results, best) where results is a list of
-    (params, mean_acc, mean_f1) tuples and best is the entry with the highest mean_f1."""
+    (params, acc, macro_f1) tuples computed over pooled out-of-fold work predictions."""
 
     param_grid = _normalize_param_grid(model, param_grid or {})
     _validate_param_grid(model, param_grid)
@@ -88,15 +91,15 @@ def train_classical_model(X, y, groups, model, cv, param_grid=None, randomized_s
         le.fit(y)
 
     if randomized_search:
-        params_list = get_random_search_params(param_grid, count)
+        params_list = get_random_search_params(param_grid, count, random_state=random_state)
     else:
         params_list = get_grid_search_params(param_grid)
 
     results = []
 
     for params in params_list:
-        work_acc_scores = []
-        work_f1_scores = []
+        oof_work_true = []
+        oof_work_pred = []
 
         for train_idx, val_idx in cv.split(X, y, groups):
             X_train_fold = X[train_idx]
@@ -112,26 +115,25 @@ def train_classical_model(X, y, groups, model, cv, param_grid=None, randomized_s
 
             sample_weights = make_sample_weights(y[train_idx], groups_train)
 
-            model.set_params(**params)
-            model.fit(X_train_fold, y_train_fold, **_sample_weight_kwarg(model, sample_weights))
+            fold_model = clone(model).set_params(**params)
+            fold_model.fit(X_train_fold, y_train_fold, **_sample_weight_kwarg(fold_model, sample_weights))
 
-            pred = model.predict(X_val_fold)
+            pred = fold_model.predict(X_val_fold)
             if label_encode:
                 pred = le.inverse_transform(pred)
 
             work_true, work_pred = majority_vote_prediction(y_val_fold, pred, groups_val)
+            oof_work_true.extend(work_true)
+            oof_work_pred.extend(work_pred)
 
-            work_acc_scores.append(metrics.accuracy_score(work_true, work_pred))
-            work_f1_scores.append(metrics.f1_score(work_true, work_pred, average="macro"))
+        oof_acc = metrics.accuracy_score(oof_work_true, oof_work_pred)
+        oof_f1 = metrics.f1_score(oof_work_true, oof_work_pred, average="macro", zero_division=0)
 
-        mean_acc = np.mean(work_acc_scores)
-        mean_f1 = np.mean(work_f1_scores)
-
-        results.append((params, mean_acc, mean_f1))
+        results.append((params, oof_acc, oof_f1))
 
         print(
             ", ".join(f"{param}={val}" for param, val in params.items()) +
-            f": accuracy={mean_acc:.4f}, macro_f1={mean_f1:.4f}"
+            f": accuracy={oof_acc:.4f}, macro_f1={oof_f1:.4f}"
         )
 
     best = get_best_result(results)
@@ -170,16 +172,16 @@ def nested_cv_classical(X, y, groups, model, param_grid, outer_cv, inner_cv,
         y_train_fit = le.transform(y_train) if label_encode else y_train
 
         sample_weights = make_sample_weights(y_train, groups_train)
-        model.set_params(**best_params)
-        model.fit(X_train, y_train_fit, **_sample_weight_kwarg(model, sample_weights))
+        outer_model = clone(model).set_params(**best_params)
+        outer_model.fit(X_train, y_train_fit, **_sample_weight_kwarg(outer_model, sample_weights))
 
-        pred = model.predict(X_test)
+        pred = outer_model.predict(X_test)
         if label_encode:
             pred = le.inverse_transform(pred)
 
         work_true, work_pred = majority_vote_prediction(y_test, pred, groups_test)
         acc = metrics.accuracy_score(work_true, work_pred)
-        f1 = metrics.f1_score(work_true, work_pred, average="macro")
+        f1 = metrics.f1_score(work_true, work_pred, average="macro", zero_division=0)
 
         fold_results.append((best_params, acc, f1))
         all_work_true.extend(work_true)
@@ -201,12 +203,14 @@ def report_metrics(all_work_true, all_work_pred):
     f1 = metrics.f1_score(
         all_work_true,
         all_work_pred,
-        average = "macro"
+        average="macro",
+        zero_division=0,
     )
 
     classification_report = metrics.classification_report(
         all_work_true,
-        all_work_pred
+        all_work_pred,
+        zero_division=0,
     )
 
     return acc, f1, classification_report
@@ -227,10 +231,10 @@ def _refit_and_collect(X, y, groups, model, params, cv, label_encode):
         y_train_fit = le.transform(y_train) if label_encode else y_train
         sample_weights = make_sample_weights(y_train, groups_train)
 
-        model.set_params(**params)
-        model.fit(X_train, y_train_fit, **_sample_weight_kwarg(model, sample_weights))
+        fold_model = clone(model).set_params(**params)
+        fold_model.fit(X_train, y_train_fit, **_sample_weight_kwarg(fold_model, sample_weights))
 
-        pred = model.predict(X_val)
+        pred = fold_model.predict(X_val)
         if label_encode:
             pred = le.inverse_transform(pred)
 
@@ -262,11 +266,11 @@ def save_classical_model(model_name, model, X, y, groups, cv, param_grid, fold_r
     y_fit = le.transform(y) if label_encode else y
     sample_weights = make_sample_weights(y, groups)
 
-    model.set_params(**best_params)
-    model.fit(X, y_fit, **_sample_weight_kwarg(model, sample_weights))
+    final_model = clone(model).set_params(**best_params)
+    final_model.fit(X, y_fit, **_sample_weight_kwarg(final_model, sample_weights))
 
     run_key = {
-        "model": type(model).__name__,
+        "model": type(final_model).__name__,
         "param_grid": {k: list(v) for k, v in (param_grid or {}).items()},
         "cv_splits": getattr(cv, "n_splits", None),
     }
@@ -289,7 +293,7 @@ def save_classical_model(model_name, model, X, y, groups, cv, param_grid, fold_r
     with open(run_dir / "metrics.json", "w") as f:
         json.dump(metrics_out, f, indent=2, default=str)
 
-    joblib.dump(model, run_dir / "model.joblib")
+    joblib.dump(final_model, run_dir / "model.joblib")
     confusion_matrix_fig.savefig(run_dir / "plots" / "confusion_matrix.png")
 
     print(f"saved to {run_dir}")

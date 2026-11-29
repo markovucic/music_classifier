@@ -1,3 +1,4 @@
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import os
 import logging
@@ -9,7 +10,7 @@ import pandas as pd
 from tqdm import tqdm
 
 from src.config import SR, SEGMENT_DURATION, MIN_LAST_DURATION, MIN_WORKS_PER_COMPOSER
-from src.utils.paths import CACHE_DIR, FEATURE_CACHE_DIR, METADATA_PATH
+from src.utils.paths import CACHE_DIR, FEATURE_CACHE_DIR, METADATA_PATH, MUSICNET_NPZ_PATH
 from src.utils.cache_hash import group_hash
 from src.features import feature_engineering
 
@@ -96,6 +97,10 @@ def make_work_level_dataset(X, y, groups):
     return np.array(X_work), np.array(y_work), np.array(work_ids)
 
 
+MUSICNET_NATIVE_SR = 44100
+_WORKER_NPZ_ARCHIVE = None
+
+
 def _find_audio_path(audio_dir, composition_id):
     """
     MusicNet recordings are split across train_data/ and test_data/ folders.
@@ -114,24 +119,94 @@ def _find_audio_path(audio_dir, composition_id):
     )
 
 
-def _load_audio_cached(path, composition_id, sr, use_cache=True):
-    """Caches the decoded waveform itself, per (composition_id, sr) - 
-    re-running feature extraction doesn't waste time on re-decoding of audio."""
+def _find_audio_path_optional(audio_dir, composition_id):
+    for split_dir in AUDIO_SPLIT_DIRS:
+        path = os.path.join(audio_dir, split_dir, f"{composition_id}.wav")
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _load_audio_cached(path, composition_id, sr, use_cache=True, npz_archive=None):
+    """Loads a recording waveform from cache, .wav file, or musicnet.npz archive."""
     cache_path = CACHE_DIR / f"audio_{composition_id}_{sr}.npy"
 
     if use_cache and os.path.exists(cache_path):
         logger.debug(f"Cache hit for {composition_id}. Loading it...")
         return np.load(cache_path)
 
-    logger.debug(f"Cache miss for {composition_id}. Loading it from .vaw...")
-    audio, _ = librosa.load(path, sr=sr)
+    if path is not None and os.path.exists(path):
+        logger.debug(f"Cache miss for {composition_id}. Loading it from .wav...")
+        audio, _ = librosa.load(path, sr=sr)
 
-    if use_cache:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        np.save(cache_path, audio)
+        if use_cache:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            np.save(cache_path, audio)
 
-    logger.debug(f"Composition {composition_id} loaded and saved to cache.")
-    return audio
+        logger.debug(f"Composition {composition_id} loaded and saved to cache.")
+        return audio
+
+    if npz_archive is not None:
+        audio, _ = npz_archive[str(composition_id)]
+        audio = np.asarray(audio, dtype=np.float32)
+        if sr != MUSICNET_NATIVE_SR:
+            audio = librosa.resample(audio, orig_sr=MUSICNET_NATIVE_SR, target_sr=sr)
+        return audio
+
+    raise FileNotFoundError(
+        f"No audio file for composition_id={composition_id} (checked .wav path {path!r} "
+        f"and archive {MUSICNET_NPZ_PATH})"
+    )
+
+
+def _init_npz_worker(npz_path):
+    global _WORKER_NPZ_ARCHIVE
+    if npz_path is not None and os.path.exists(npz_path):
+        _WORKER_NPZ_ARCHIVE = np.load(npz_path, encoding="latin1", allow_pickle=True)
+
+
+def _extract_recording_segments(task):
+    composition_id, composer, work_id, audio_dir, sr, segment_length, min_last_length, missing_groups, use_cache, npz_path = task
+    path = _find_audio_path_optional(audio_dir, composition_id)
+    npz_archive = _WORKER_NPZ_ARCHIVE
+    close_local = False
+    if path is None and npz_archive is None and npz_path is not None and os.path.exists(npz_path):
+        npz_archive = np.load(npz_path, encoding="latin1", allow_pickle=True)
+        close_local = True
+
+    try:
+        audio = _load_audio_cached(path, composition_id, sr, use_cache=use_cache, npz_archive=npz_archive)
+    finally:
+        if close_local and npz_archive is not None:
+            npz_archive.close()
+
+    computed = {name: [] for name in missing_groups}
+    computing_time = {name: 0.0 for name in missing_groups}
+    context_time = 0.0
+    y = []
+    groups = []
+
+    for start in range(0, len(audio), segment_length):
+        segment = audio[start: min(start + segment_length, len(audio))]
+
+        if len(segment) < min_last_length:
+            continue
+
+        if missing_groups:
+            start_time_ = time.time()
+            ctx = feature_engineering._build_context(segment, sr, needed_groups=missing_groups)
+            context_time += time.time() - start_time_
+
+            for name in missing_groups:
+                start_time_ = time.time()
+                values_fn, _ = feature_engineering.FEATURE_REGISTRY[name]
+                computed[name].append(values_fn(ctx))
+                computing_time[name] += time.time() - start_time_
+
+        y.append(composer)
+        groups.append(work_id)
+
+    return computed, y, groups, context_time, computing_time
 
 
 def make_dataset(
@@ -140,12 +215,14 @@ def make_dataset(
     sr=SR,
     segment_duration=SEGMENT_DURATION,
     min_last_duration=MIN_LAST_DURATION,
-    use_cache=True
+    use_cache=True,
+    n_jobs=1,
+    npz_path=MUSICNET_NPZ_PATH,
 ):
     """
     Caches each feature group separately.
-    Adding, removing or editing one group in feature_engineering.FEATURE_REGISTRY 
-    only recomputes that group
+    Adding, removing or editing one group in feature_engineering.FEATURE_REGISTRY
+    only recomputes that group. Falls back to musicnet.npz when .wav files are absent.
     """
     ids = sorted(metadata_split["id"].astype(str).tolist())
     dataset_id = hashlib.sha1(
@@ -177,48 +254,92 @@ def make_dataset(
         X = np.concatenate(
             [cached_groups[name] for name in feature_engineering.FEATURE_REGISTRY], axis=1
         )
-        logger.info(f"No cache misses. Loaded all data")
+        logger.info("No cache misses. Loaded all data")
         return X, meta["y"], meta["groups"]
 
     computed = {name: [] for name in missing_groups}
-    computing_time = {name: 0 for name in missing_groups}
-    context_time = 0
- 
+    computing_time = {name: 0.0 for name in missing_groups}
+    context_time = 0.0
+
     y = []
     groups = []
 
     segment_length = sr * segment_duration
     min_last_length = sr * min_last_duration
 
-    for _, row in tqdm(
-        metadata_split.iterrows(),
-        total=len(metadata_split),
-        desc="Processing (grouped)"
-    ):
-        path = _find_audio_path(audio_dir, row["id"])
-        audio = _load_audio_cached(path, row["id"], sr, use_cache=use_cache)
+    npz_path_str = str(npz_path) if npz_path is not None and os.path.exists(npz_path) else None
+    tasks = [
+        (
+            row["id"],
+            row["composer"],
+            row["work_id"],
+            audio_dir,
+            sr,
+            segment_length,
+            min_last_length,
+            missing_groups,
+            use_cache,
+            npz_path_str,
+        )
+        for _, row in metadata_split.iterrows()
+    ]
 
-        for start in range(0, len(audio), segment_length):
-            segment = audio[start: min(start + segment_length, len(audio))]
+    workers = os.cpu_count() if n_jobs == -1 else max(1, int(n_jobs))
 
-            if len(segment) < min_last_length:
-                continue
-
-            if missing_groups:
-                start_time_ = time.time()
-                ctx = feature_engineering._build_context(segment, sr, needed_groups=missing_groups)
-                end_time_ = time.time()
-                context_time += end_time_ - start_time_
-
+    if workers > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(
+            max_workers=min(workers, len(tasks)),
+            initializer=_init_npz_worker,
+            initargs=(npz_path_str,),
+        ) as executor:
+            results_iter = tqdm(
+                executor.map(_extract_recording_segments, tasks),
+                total=len(tasks),
+                desc=f"Processing (grouped, {min(workers, len(tasks))} workers)",
+            )
+            for rec_computed, rec_y, rec_groups, rec_ctx_t, rec_comp_t in results_iter:
+                context_time += rec_ctx_t
                 for name in missing_groups:
-                    start_time_ = time.time()
-                    values_fn, _ = feature_engineering.FEATURE_REGISTRY[name]
-                    computed[name].append(values_fn(ctx))
-                    end_time_ = time.time()
-                    computing_time[name] += end_time_ - start_time_
+                    computed[name].extend(rec_computed[name])
+                    computing_time[name] += rec_comp_t[name]
+                y.extend(rec_y)
+                groups.extend(rec_groups)
+    else:
+        npz_archive = (
+            np.load(npz_path_str, encoding="latin1", allow_pickle=True)
+            if npz_path_str is not None
+            else None
+        )
+        try:
+            for task in tqdm(tasks, total=len(tasks), desc="Processing (grouped)"):
+                composition_id, composer, work_id = task[0], task[1], task[2]
+                path = _find_audio_path_optional(audio_dir, composition_id)
+                audio = _load_audio_cached(
+                    path, composition_id, sr, use_cache=use_cache, npz_archive=npz_archive
+                )
 
-            y.append(row["composer"])
-            groups.append(row["work_id"])
+                for start in range(0, len(audio), segment_length):
+                    segment = audio[start: min(start + segment_length, len(audio))]
+
+                    if len(segment) < min_last_length:
+                        continue
+
+                    if missing_groups:
+                        start_time_ = time.time()
+                        ctx = feature_engineering._build_context(segment, sr, needed_groups=missing_groups)
+                        context_time += time.time() - start_time_
+
+                        for name in missing_groups:
+                            start_time_ = time.time()
+                            values_fn, _ = feature_engineering.FEATURE_REGISTRY[name]
+                            computed[name].append(values_fn(ctx))
+                            computing_time[name] += time.time() - start_time_
+
+                    y.append(composer)
+                    groups.append(work_id)
+        finally:
+            if npz_archive is not None:
+                npz_archive.close()
 
     logger.info(f"Total time for context build: {context_time:.2f} seconds")
 

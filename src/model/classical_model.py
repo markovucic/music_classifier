@@ -1,9 +1,11 @@
 import hashlib
+import inspect
 import json
 import random
 from itertools import product
 
 import joblib
+from joblib import Parallel, delayed
 import numpy as np
 from matplotlib import pyplot as plt
 from sklearn import metrics
@@ -17,6 +19,9 @@ from src.utils.paths import OUTPUT_DIR
 
 
 def _sample_weight_kwarg(model, sample_weights):
+    estimator = model.steps[-1][1] if isinstance(model, Pipeline) else model
+    if "sample_weight" not in inspect.signature(estimator.fit).parameters:
+        return {}
     if isinstance(model, Pipeline):
         return {f"{model.steps[-1][0]}__sample_weight": sample_weights}
     return {"sample_weight": sample_weights}
@@ -76,8 +81,42 @@ def get_best_result(results, thresholds=(0.01, 0.05, 0.1, 0.2)):
     return max(candidates, key=lambda r: r[2])
 
 
+def _eval_param_combo(X, y, groups, model, splits, params, le, label_encode):
+    oof_work_true = []
+    oof_work_pred = []
+
+    for train_idx, val_idx in splits:
+        X_train_fold = X[train_idx]
+        y_train_fold = y[train_idx]
+        groups_train = groups[train_idx]
+
+        X_val_fold = X[val_idx]
+        y_val_fold = y[val_idx]
+        groups_val = groups[val_idx]
+
+        if label_encode:
+            y_train_fold = le.transform(y_train_fold)
+
+        sample_weights = make_sample_weights(y[train_idx], groups_train)
+
+        fold_model = clone(model).set_params(**params)
+        fold_model.fit(X_train_fold, y_train_fold, **_sample_weight_kwarg(fold_model, sample_weights))
+
+        pred = fold_model.predict(X_val_fold)
+        if label_encode:
+            pred = le.inverse_transform(pred)
+
+        work_true, work_pred = majority_vote_prediction(y_val_fold, pred, groups_val)
+        oof_work_true.extend(work_true)
+        oof_work_pred.extend(work_pred)
+
+    oof_acc = metrics.accuracy_score(oof_work_true, oof_work_pred)
+    oof_f1 = metrics.f1_score(oof_work_true, oof_work_pred, average="macro", zero_division=0)
+    return params, oof_acc, oof_f1
+
+
 def train_classical_model(X, y, groups, model, cv, param_grid=None, randomized_search=False,
-                           count=10, label_encode=False, random_state=RANDOM_STATE):
+                           count=10, label_encode=False, random_state=RANDOM_STATE, grid_n_jobs=1):
     """Grid/randomized search over param_grid, evaluated with group-aware CV + majority vote
     per combination. Returns (results, best) where results is a list of
     (params, acc, macro_f1) tuples computed over pooled out-of-fold work predictions."""
@@ -95,42 +134,20 @@ def train_classical_model(X, y, groups, model, cv, param_grid=None, randomized_s
     else:
         params_list = get_grid_search_params(param_grid)
 
-    results = []
+    splits = list(cv.split(X, y, groups))
 
-    for params in params_list:
-        oof_work_true = []
-        oof_work_pred = []
+    if grid_n_jobs != 1 and len(params_list) > 1:
+        results = Parallel(n_jobs=grid_n_jobs)(
+            delayed(_eval_param_combo)(X, y, groups, model, splits, params, le, label_encode)
+            for params in params_list
+        )
+    else:
+        results = [
+            _eval_param_combo(X, y, groups, model, splits, params, le, label_encode)
+            for params in params_list
+        ]
 
-        for train_idx, val_idx in cv.split(X, y, groups):
-            X_train_fold = X[train_idx]
-            y_train_fold = y[train_idx]
-            groups_train = groups[train_idx]
-
-            X_val_fold = X[val_idx]
-            y_val_fold = y[val_idx]
-            groups_val = groups[val_idx]
-
-            if label_encode:
-                y_train_fold = le.transform(y_train_fold)
-
-            sample_weights = make_sample_weights(y[train_idx], groups_train)
-
-            fold_model = clone(model).set_params(**params)
-            fold_model.fit(X_train_fold, y_train_fold, **_sample_weight_kwarg(fold_model, sample_weights))
-
-            pred = fold_model.predict(X_val_fold)
-            if label_encode:
-                pred = le.inverse_transform(pred)
-
-            work_true, work_pred = majority_vote_prediction(y_val_fold, pred, groups_val)
-            oof_work_true.extend(work_true)
-            oof_work_pred.extend(work_pred)
-
-        oof_acc = metrics.accuracy_score(oof_work_true, oof_work_pred)
-        oof_f1 = metrics.f1_score(oof_work_true, oof_work_pred, average="macro", zero_division=0)
-
-        results.append((params, oof_acc, oof_f1))
-
+    for params, oof_acc, oof_f1 in results:
         print(
             ", ".join(f"{param}={val}" for param, val in params.items()) +
             f": accuracy={oof_acc:.4f}, macro_f1={oof_f1:.4f}"
@@ -146,7 +163,7 @@ def train_classical_model(X, y, groups, model, cv, param_grid=None, randomized_s
 
 
 def nested_cv_classical(X, y, groups, model, param_grid, outer_cv, inner_cv,
-                         randomized_search=False, count=10, label_encode=False):
+                         randomized_search=False, count=10, label_encode=False, grid_n_jobs=1):
     """Nested cross-validation - because of small dataset training size.
     Outer loop = generalization estimate, inner loop (train_classical_model) = tuning.
     Returns (fold_results, all_work_true, all_work_pred):
@@ -164,7 +181,7 @@ def nested_cv_classical(X, y, groups, model, param_grid, outer_cv, inner_cv,
         _, best = train_classical_model(
             X_train, y_train, groups_train, model, inner_cv,
             param_grid=param_grid, randomized_search=randomized_search,
-            count=count, label_encode=label_encode,
+            count=count, label_encode=label_encode, grid_n_jobs=grid_n_jobs,
         )
         best_params = best[0]
 
@@ -247,7 +264,7 @@ def _refit_and_collect(X, y, groups, model, params, cv, label_encode):
 
 def save_classical_model(model_name, model, X, y, groups, cv, param_grid, fold_results,
                           acc, f1, report, confusion_matrix_fig, randomized_search=False,
-                          count=10, label_encode=False):
+                          count=10, label_encode=False, grid_n_jobs=1):
     """Refits on the FULL dataset to get one deployable model - nested CV's fold_results are
     per-outer-fold best_params (possibly different each fold), not a single answer, so tuning
     is redone once more on everything if a param_grid was given. Saves that model plus this
@@ -257,6 +274,7 @@ def save_classical_model(model_name, model, X, y, groups, cv, param_grid, fold_r
         _, best = train_classical_model(
             X, y, groups, model, cv, param_grid=param_grid,
             randomized_search=randomized_search, count=count, label_encode=label_encode,
+            grid_n_jobs=grid_n_jobs,
         )
         best_params = best[0]
     else:
@@ -273,6 +291,8 @@ def save_classical_model(model_name, model, X, y, groups, cv, param_grid, fold_r
         "model": type(final_model).__name__,
         "param_grid": {k: list(v) for k, v in (param_grid or {}).items()},
         "cv_splits": getattr(cv, "n_splits", None),
+        "n_samples": int(len(X)),
+        "n_features": int(X.shape[1]),
     }
     run_hash = hashlib.sha1(json.dumps(run_key, sort_keys=True, default=str).encode()).hexdigest()[:8]
     run_dir = OUTPUT_DIR / f"{model_name}_{run_hash}"
@@ -301,7 +321,8 @@ def save_classical_model(model_name, model, X, y, groups, cv, param_grid, fold_r
 
 
 def run_classical_train_pipeline(model_name, X, y, groups, model, cv, param_grid=None, outer_cv=None,
-                  randomized_search=False, count=10, label_encode=False, save_model=True):
+                  randomized_search=False, count=10, label_encode=False, save_model=True,
+                  grid_n_jobs=1):
     """Full classical model training pipeline.
     Evaluates the model with cross-validation. If supplied - runs hyperparameter search,
     in that case performing nested cross-validation, then prints the report and plots the confusion
@@ -327,11 +348,13 @@ def run_classical_train_pipeline(model_name, X, y, groups, model, cv, param_grid
         fold_results, all_work_true, all_work_pred = nested_cv_classical(
             X, y, groups, model, param_grid, outer_cv, cv,
             randomized_search=randomized_search, count=count, label_encode=label_encode,
+            grid_n_jobs=grid_n_jobs,
         )
     else:
         _, best = train_classical_model(
             X, y, groups, model, cv, param_grid=param_grid,
             randomized_search=randomized_search, count=count, label_encode=label_encode,
+            grid_n_jobs=grid_n_jobs,
         )
         fold_results = [best]
         all_work_true, all_work_pred = _refit_and_collect(
@@ -339,23 +362,29 @@ def run_classical_train_pipeline(model_name, X, y, groups, model, cv, param_grid
         )
 
     acc, f1, report = report_metrics(all_work_true, all_work_pred)
+    fold_accs = [r[1] for r in fold_results]
+    fold_f1s = [r[2] for r in fold_results]
 
     print(report)
-    print(f"Overall work accuracy: {acc:.4f}")
-    print(f"Overall work macro F1: {f1:.4f}")
+    print(f"Overall work accuracy: {acc:.4f} (fold mean: {np.mean(fold_accs):.4f} ± {np.std(fold_accs):.4f})")
+    print(f"Overall work macro F1: {f1:.4f} (fold mean: {np.mean(fold_f1s):.4f} ± {np.std(fold_f1s):.4f})")
 
     disp = metrics.ConfusionMatrixDisplay.from_predictions(
         all_work_true,
         all_work_pred,
         normalize="true"
     )
-    plt.show()
+    disp.ax_.set_title(f"{model_name} — nested CV")
 
     run_dir = None
     if save_model:
         run_dir = save_classical_model(
             model_name, model, X, y, groups, cv, param_grid, fold_results, acc, f1, report,
             disp.figure_, randomized_search=randomized_search, count=count, label_encode=label_encode,
+            grid_n_jobs=grid_n_jobs,
         )
+
+    plt.tight_layout()
+    plt.show()
 
     return fold_results, all_work_true, all_work_pred, run_dir

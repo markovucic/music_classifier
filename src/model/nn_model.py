@@ -1,3 +1,4 @@
+from collections import Counter
 import json
 import hashlib
 import random
@@ -10,7 +11,7 @@ from torch.utils.data import Dataset, DataLoader, TensorDataset, WeightedRandomS
 from matplotlib import pyplot as plt
 from sklearn import metrics
 from sklearn.preprocessing import LabelEncoder, StandardScaler
-from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold, StratifiedKFold
+from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold, StratifiedKFold, StratifiedShuffleSplit
 
 from src.config import N_SPLITS, RANDOM_STATE
 from src.model.classical_model import get_best_result
@@ -392,6 +393,8 @@ def _fit_and_predict_feature_fold(
         torch.tensor(y_train, dtype=torch.long),
     )
 
+    drop_last = len(train_dataset) > batch_size and (len(train_dataset) % batch_size == 1)
+
     if groups is not None and class_balanced:
         sample_weights = make_sample_weights(y[train_idx], groups[train_idx])
         generator = torch.Generator()
@@ -402,12 +405,12 @@ def _fit_and_predict_feature_fold(
             replacement=True,
             generator=generator,
         )
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, sampler=sampler)
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, sampler=sampler, drop_last=drop_last)
         criterion = torch.nn.CrossEntropyLoss(label_smoothing=label_smoothing)
     else:
         generator = torch.Generator()
         generator.manual_seed(seed)
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, generator=generator)
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, generator=generator, drop_last=drop_last)
         loss_weights = _make_class_weights(y_train, n_classes, device) if class_balanced else None
         criterion = torch.nn.CrossEntropyLoss(weight=loss_weights, label_smoothing=label_smoothing)
 
@@ -756,16 +759,24 @@ def nested_cv_feature_model(
 
 def save_feature_model(model_name, model_class, X, y, groups, cv_results, epochs=20,
                            batch_size=64, learning_rate=1e-3, weight_decay=0.0,
+                           label_smoothing=0.0, model_kwargs=None, class_balanced=True,
                            random_state=42, device=None):
     """Refit on (nearly) all data for the same number of epochs used in CV -
     then save it + cv_results (performance estimate)"""
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    _set_seed(random_state)
 
+    X, y, groups = _validate_feature_inputs(X, y, groups)
     le = LabelEncoder()
     y_encoded = le.fit_transform(y)
+    n_classes = len(le.classes_)
 
-    gss = GroupShuffleSplit(n_splits=1, test_size=0.1, random_state=random_state)
-    train_idx, val_idx = next(gss.split(X, y_encoded, groups))
+    if groups is not None:
+        splitter = GroupShuffleSplit(n_splits=1, test_size=0.1, random_state=random_state)
+        train_idx, val_idx = next(splitter.split(X, y_encoded, groups))
+    else:
+        splitter = StratifiedShuffleSplit(n_splits=1, test_size=0.1, random_state=random_state)
+        train_idx, val_idx = next(splitter.split(X, y_encoded))
 
     scaler = StandardScaler()
     X_train = scaler.fit_transform(X[train_idx])
@@ -775,12 +786,24 @@ def save_feature_model(model_name, model_class, X, y, groups, cv_results, epochs
     train_dataset = TensorDataset(
         torch.tensor(X_train, dtype=torch.float32), torch.tensor(y_train, dtype=torch.long)
     )
-    sample_weights = make_sample_weights(y[train_idx], groups[train_idx])
-    sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, sampler=sampler)
+    generator = torch.Generator()
+    generator.manual_seed(random_state)
+    drop_last = len(train_dataset) > batch_size and (len(train_dataset) % batch_size == 1)
+    if groups is not None and class_balanced:
+        sample_weights = make_sample_weights(y[train_idx], groups[train_idx])
+        sampler = WeightedRandomSampler(
+            sample_weights, num_samples=len(sample_weights), replacement=True, generator=generator
+        )
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, sampler=sampler, drop_last=drop_last)
+        criterion = torch.nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    else:
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, generator=generator, drop_last=drop_last)
+        loss_weights = _make_class_weights(y_train, n_classes, device) if class_balanced else None
+        criterion = torch.nn.CrossEntropyLoss(weight=loss_weights, label_smoothing=label_smoothing)
 
-    model = model_class(input_size=X.shape[1], num_classes=len(le.classes_)).to(device)
-    criterion = torch.nn.CrossEntropyLoss()
+    model = model_class(
+        input_size=X.shape[1], num_classes=n_classes, **(model_kwargs or {})
+    ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
     model, history = train_and_evaluate_feature_model(
@@ -792,7 +815,8 @@ def save_feature_model(model_name, model_class, X, y, groups, cv_results, epochs
     run_key = {
         "model": model_class.__name__, "epochs": epochs, "batch_size": batch_size,
         "learning_rate": learning_rate, "weight_decay": weight_decay,
-        "n_splits": len(cv_results["fold_results"]),
+        "label_smoothing": label_smoothing, "n_splits": len(cv_results["fold_results"]),
+        "n_samples": int(len(X)), "n_features": int(X.shape[1]),
     }
     run_hash = hashlib.sha1(json.dumps(run_key, sort_keys=True, default=str).encode()).hexdigest()[:8]
     run_dir = OUTPUT_DIR / f"{model_name}_{run_hash}"
@@ -802,11 +826,18 @@ def save_feature_model(model_name, model_class, X, y, groups, cv_results, epochs
         json.dump(run_key, f, indent=2)
 
     metrics_out = {
-        "accuracy": cv_results["mean_accuracy"],
-        "macro_f1": cv_results["mean_macro_f1"],
+        "accuracy": cv_results.get("overall_accuracy", cv_results["mean_accuracy"]),
+        "macro_f1": cv_results.get("overall_macro_f1", cv_results["mean_macro_f1"]),
+        "mean_fold_accuracy": cv_results["mean_accuracy"],
+        "mean_fold_macro_f1": cv_results["mean_macro_f1"],
         "classification_report": cv_results["classification_report"],
         "fold_results": [
-            {"fold": r["fold"], "accuracy": r["accuracy"], "macro_f1": r["macro_f1"]}
+            {
+                "fold": r["fold"],
+                "best_candidate": r.get("best_candidate"),
+                "accuracy": r["accuracy"],
+                "macro_f1": r["macro_f1"],
+            }
             for r in cv_results["fold_results"]
         ],
     }
@@ -824,7 +855,7 @@ def save_feature_model(model_name, model_class, X, y, groups, cv_results, epochs
     ax[0].legend()
     ax[1].plot(history["train_accuracy"], label="train")
     ax[1].plot(history["val_accuracy"], label="val")
-    ax[1].set_title("Segment-level accuracy")
+    ax[1].set_title("Accuracy")
     ax[1].legend()
     fig.tight_layout()
     fig.savefig(run_dir / "plots" / "loss_curve.png")
@@ -847,7 +878,7 @@ def run_feature_experiment(model_name, model_class, X, y, groups, n_splits=5, ep
                                batch_size=64, learning_rate=1e-3, weight_decay=0.0,
                                random_state=42, device=None, print_every=5, show_plots=True,
                                save_model=True):
-    """Runs evaluation.cross_validate_feature_model for the honest estimate, then (if
+    """Runs cross_validate_feature_model for a single fixed architecture, then (if
     save_model) refits on (nearly) all data and saves under output/{model_name}_{hash}/."""
     cv_results = cross_validate_feature_model(
         model_class, X, y, groups, n_splits=n_splits, epochs=epochs, batch_size=batch_size,
@@ -861,6 +892,68 @@ def run_feature_experiment(model_name, model_class, X, y, groups, n_splits=5, ep
             model_name, model_class, X, y, groups, cv_results, epochs=epochs,
             batch_size=batch_size, learning_rate=learning_rate, weight_decay=weight_decay,
             random_state=random_state, device=device,
+        )
+
+    return cv_results, run_dir
+
+
+def run_nested_feature_experiment(
+    model_name,
+    candidates,
+    X,
+    y,
+    groups=None,
+    *,
+    outer_splits=N_SPLITS,
+    inner_splits=4,
+    random_state=RANDOM_STATE,
+    device=None,
+    aggregation="soft",
+    class_balanced=True,
+    show_plots=True,
+    save_model=True,
+):
+    """Full nested-CV pipeline for candidate feature MLPs.
+    Runs nested_cv_feature_model for an unbiased estimate across candidate architectures/configs,
+    then (if save_model=True) refits the most frequently selected candidate on nearly all data
+    and saves model + scaler + label encoder + metrics under output/{model_name}_{hash}/."""
+    cv_results = nested_cv_feature_model(
+        candidates,
+        X,
+        y,
+        groups,
+        outer_splits=outer_splits,
+        inner_splits=inner_splits,
+        random_state=random_state,
+        device=device,
+        aggregation=aggregation,
+        class_balanced=class_balanced,
+        show_plots=show_plots,
+        title=f"{model_name} — {outer_splits}×{inner_splits} nested CV",
+    )
+
+    run_dir = None
+    if save_model:
+        counts = Counter(r["best_candidate"] for r in cv_results["fold_results"])
+        winner_name = counts.most_common(1)[0][0]
+        winner = next(c for c in candidates if c["name"] == winner_name)
+        print(f"\nFinal refit candidate (most selected across outer folds): {winner_name}")
+        run_dir = save_feature_model(
+            model_name,
+            winner["model_class"],
+            X,
+            y,
+            groups,
+            cv_results,
+            epochs=winner.get("epochs", 20),
+            batch_size=winner.get("batch_size", 64),
+            learning_rate=winner.get("learning_rate", 1e-3),
+            weight_decay=winner.get("weight_decay", 0.0),
+            label_smoothing=winner.get("label_smoothing", 0.0),
+            model_kwargs=winner.get("model_kwargs"),
+            class_balanced=class_balanced,
+            random_state=random_state,
+            device=device,
         )
 
     return cv_results, run_dir
